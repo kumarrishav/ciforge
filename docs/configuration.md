@@ -152,6 +152,8 @@ their private copy of the project folder and see the rest of the machine read-on
 each other.
 
 - **Linux only**, and Docker must run on the same machine. It doesn't work from inside a CI job's own container.
+- **Versions are yours to match.** The machine's Java must be at least the version in `pom.xml`, and Node.js should be the
+  same major version as `[image] base`.
 - **Name your tools.** ciforge reruns steps when Node.js, npm, pnpm, Java, Maven or a command in `tools` is upgraded. It
   can't notice changes to anything you don't list.
 - **Steps can read the machine's files**, including the home folder of the user who runs ciforge, with its keys and

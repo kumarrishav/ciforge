@@ -14,6 +14,11 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      # the sample Maven project needs 21; the runner's default is older
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
       - name: Install Blood
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
