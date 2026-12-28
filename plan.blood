@@ -124,8 +124,10 @@ priv fn package_name(p: ciforge.project.Project, dir: str) -> str {
 
 /// `only` is the workspace package that is shipped, if not all of them.
 priv fn install_cmd(p: ciforge.project.Project, prod: bool, only: str) -> str {
-    let cmd = if p.pm == "pnpm" { "pnpm install --frozen-lockfile --prefer-offline${if prod { " --prod" } else { "" }}" }
-        else { "npm ci${if prod { " --omit=dev" } else { "" }} --prefer-offline --no-audit --no-fund" }
+    // without a lockfile, `npm ci` and a frozen install refuse to start
+    let locked = !p.lockfile.is_empty()
+    let cmd = if p.pm == "pnpm" { "pnpm install ${if locked { "--frozen-lockfile" } else { "--no-frozen-lockfile" }} --prefer-offline${if prod { " --prod" } else { "" }}" }
+        else { "npm ${if locked { "ci" } else { "install --no-package-lock" }}${if prod { " --omit=dev" } else { "" }} --prefer-offline --no-audit --no-fund" }
     if only.len() > 0 { cmd.push(if p.pm == "pnpm" { " --filter '${package_name(p, only)}...'" } else { " --workspace $only" }) }
     let out = if p.skip_prepare(prod) { "npm pkg delete scripts.prepare && $cmd" } else { cmd }
     for k in p.packages {

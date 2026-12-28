@@ -383,6 +383,8 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     // an [install] table means nothing to Maven
     if p.pm == "maven" { c.install.pass_env = [] }
     for w in ciforge.env.expand(mut c) { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} $w") }
+    let unlocked = if c.install.run.is_some() { "" } else { p.lock_warning() }
+    if !unlocked.is_empty() { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} $unlocked") }
     c.known = known_values(c, root)?
     let image_off = ciforge.plan.image_off(c)?
     let tags = image_tags(c, p, o)
@@ -589,7 +591,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         try {
             let o = parse_args(std.os.args())?
             if o.cmd == "help" { std.sys.Stdio.write_out(HELP) ?? (); return 0 }
-            if o.cmd == "version" { std.sys.Stdio.write_out("ciforge 0.1.1\n") ?? (); return 0 }
+            if o.cmd == "version" { std.sys.Stdio.write_out("ciforge 0.1.2\n") ?? (); return 0 }
             let look = ciforge.ui.Look.detect(o.quiet)
             main_run(o, look)?
         } catch {

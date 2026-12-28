@@ -20,6 +20,7 @@ pub struct Project {
     pub name: str
     /// npm, pnpm or maven
     pub pm: str
+    /// Empty when there is none that npm or pnpm can use.
     pub lockfile: str = ""
     /// Maven: the Java version to build and run with.
     pub java: u64 = 0
@@ -281,6 +282,22 @@ pub fn resolve(dir: str) -> str needs { std.sys.Fs } fails { ciforge.Error } {
     try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => fail ciforge.Error { what: "no such folder: $dir" } }
 }
 
+/// Which tool installs a project without a lockfile.
+priv fn manager(package_json: str, pnpm_file: bool) -> str {
+    if pnpm_file { return "pnpm" }
+    let at = package_json.find("\"packageManager\"") ?? return "npm"
+    let rest = package_json[at + 16..package_json.len()].clone()
+    let value = rest.split("\"")
+    if value.len() > 1 && value[1].starts_with("pnpm@") { "pnpm" } else { "npm" }
+}
+
+/// What to say about a missing lockfile, or nothing.
+pub fn Project.lock_warning(p: Project) -> str {
+    if p.pm == "maven" || !p.lockfile.is_empty() || !p.has_deps { return "" }
+    let file = if p.pm == "pnpm" { "pnpm-lock.yaml" } else { "package-lock.json" }
+    "no $file, so ciforge runs `${p.pm} install`, and versions can differ between machines. To fix them, commit $file"
+}
+
 priv fn open_node(root: str) -> Project needs { std.sys.Fs } fails { ciforge.Error } {
     let .Some(pj) = ciforge.read_opt("$root/package.json") else { fail ciforge.Error { what: "no package.json in $root" } }
     let (pm, lockfile) = if ciforge.exists("$root/pnpm-lock.yaml") { ("pnpm", "pnpm-lock.yaml") }
@@ -289,7 +306,7 @@ priv fn open_node(root: str) -> Project needs { std.sys.Fs } fails { ciforge.Err
         else if ciforge.exists("$root/yarn.lock") || ciforge.exists("$root/bun.lock") || ciforge.exists("$root/bun.lockb") {
             fail ciforge.Error { what: "ciforge installs with npm or pnpm, and this project uses ${if ciforge.exists("$root/yarn.lock") { "Yarn" } else { "Bun" }}. `pnpm import` turns a Yarn lockfile into pnpm-lock.yaml; `npm install` makes a package-lock.json" }
         }
-        else { fail ciforge.Error { what: "no package-lock.json or pnpm-lock.yaml in $root. Commit a lockfile so every build installs the same versions" } }
+        else { (manager(pj, ciforge.exists("$root/pnpm-workspace.yaml")), "") }
     let p = Project { root: root.clone(), name: "app", pm, lockfile }
     try { read_package(pj, mut p)? } catch { std.json.Bad { .. } => fail ciforge.Error { what: "package.json is not valid JSON" } }
     for f in [".nvmrc", ".node-version"] {
@@ -327,6 +344,13 @@ pub fn open(root: str, c: ciforge.config.Config) -> Project needs { std.sys.Fs, 
     }
     if p.workspace { find_packages(mut p)? }
     p
+}
+
+test "the tool for a project without a lockfile" {
+    assert manager("{\"packageManager\": \"pnpm@9.1.0\"}", false) == "pnpm"
+    assert manager("{\"packageManager\": \"npm@10.0.0\"}", false) == "npm"
+    assert manager("{\"name\": \"pnpm@1\"}", false) == "npm"
+    assert manager("{}", true) == "pnpm"
 }
 
 test "pom.xml facts" {

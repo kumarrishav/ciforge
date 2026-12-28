@@ -158,6 +158,13 @@ shapes)
   echo 20 > "$P/.nvmrc"; run plan; ok ".nvmrc chooses the image" 'has "node:20-slim"'; rm "$P/.nvmrc"
   app '{"test":"echo tested"}'; run; ok "a library has no image" '[ $code = 0 ] && has "no image:" && has "✓ test"'
   run --push; ok "asking for an image without a start command is an error" '[ $code = 2 ]'
+  cp "$P/package.json" "$T/keep.json"; cp "$P/package-lock.json" "$T/keep-lock.json"
+  echo '{"name":"cf-e2e-shapes","version":"1.0.0","scripts":{"test":"node a.js","start":"node a.js"},"dependencies":{"ms":"2.1.3"}}' > "$P/package.json"; cp "$P/a.js" "$T/keep.js"; echo 'console.log("up", require("ms")("1s"))' > "$P/a.js"; rm "$P/package-lock.json"
+  run; ok "without a lockfile it installs and warns" '[ $code = 0 ] && has "warning no package-lock.json" && [ "$(docker run --rm $img:latest)" = "up 1000" ]'
+  run; ok "and reuses what it installed" 'has " 0 ran"'
+  sed 's/"version"/"packageManager":"pnpm@9.15.4","version"/' "$P/package.json" > "$T/x"; cp "$T/x" "$P/package.json"
+  run; ok "the same with pnpm" '[ $code = 0 ] && has "warning no pnpm-lock.yaml" && [ "$(docker run --rm $img:latest)" = "up 1000" ]'
+  cp "$T/keep.json" "$P/package.json"; cp "$T/keep-lock.json" "$P/package-lock.json"; cp "$T/keep.js" "$P/a.js"
   mv "$P/package-lock.json" "$P/yarn.lock"; run; ok "Yarn is explained" '[ $code = 2 ] && has "uses Yarn"'; rm "$P/yarn.lock"
   mkdir -p "$P/packages/util" "$P/apps/api" "$P/apps/web"
   echo '{"name":"cf-e2e-shapes","private":true,"workspaces":["packages/*","apps/*"]}' > "$P/package.json"

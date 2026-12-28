@@ -6,7 +6,9 @@ Install ciforge as described in the [README](../README.md#install), and start Do
 
 Your project needs:
 
-- a committed `package-lock.json`, `npm-shrinkwrap.json` or `pnpm-lock.yaml`
+- a committed `package-lock.json`, `npm-shrinkwrap.json` or `pnpm-lock.yaml`, so that every build gets the same versions.
+  Without one, ciforge warns and runs `npm install`, or `pnpm install` if `packageManager` or `pnpm-workspace.yaml` asks for
+  pnpm. It keeps using the versions it got until `package.json` changes or its cache is gone
 - a `start` script or a `main` entry, so the image knows how to start. Without one, ciforge runs the steps and makes no image
 - any of the scripts `lint`, `test` and `build`; missing ones are skipped
 
@@ -286,7 +288,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - run: curl -fsSL https://raw.githubusercontent.com/kumarrishav/ciforge/main/install.sh | CIFORGE_VERSION=0.1.1 sh
+      - run: curl -fsSL https://raw.githubusercontent.com/kumarrishav/ciforge/main/install.sh | CIFORGE_VERSION=0.1.2 sh
       - run: ciforge --tag "$GITHUB_SHA"
 ```
 

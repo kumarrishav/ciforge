@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Without a lockfile, ciforge runs `npm install` or `pnpm install` and warns, instead of stopping
+
 ## 0.1.1
 
 - **On Linux, steps run directly on the machine**, as they already did on a Mac. Docker no longer puts a sandbox around

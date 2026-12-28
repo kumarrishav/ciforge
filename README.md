@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/kumarrishav/ciforge/main/install.sh
 It runs on macOS 15+ with an Apple chip, and on Linux (x64 and ARM) with glibc 2.34 or newer, such as Ubuntu 22.04 or
 Debian 12.
 To make images you also need Docker 25 or newer. Without it, ciforge
-runs the steps, warns, and skips the image. `CIFORGE_VERSION=0.1.1` before `sh` installs
+runs the steps, warns, and skips the image. `CIFORGE_VERSION=0.1.2` before `sh` installs
 a certain version, and `CIFORGE_DIR` chooses the folder. The files are also under
 [Releases](https://github.com/kumarrishav/ciforge/releases). To build it yourself, see [Contributing](CONTRIBUTING.md).
 
