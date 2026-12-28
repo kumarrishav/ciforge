@@ -7,6 +7,7 @@ Bug reports and pull requests are welcome. For a large change, please open an is
 Install Blood 0.0.25 and Docker as described in the [README](README.md#install), then:
 
 ```sh
+blood pkg fetch                          # once, downloads the two libraries
 blood check                              # types and ownership
 blood test                               # unit tests
 blood build ciforge.main -o ./ciforge

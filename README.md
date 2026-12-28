@@ -38,6 +38,7 @@ curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/kumarrishav/ciforge && cd ciforge
+blood pkg fetch
 blood build ciforge.main -o ./ciforge
 sudo ln -s "$PWD/ciforge" /usr/local/bin/ciforge
 ```
