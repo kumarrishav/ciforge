@@ -4,9 +4,13 @@ Bug reports and pull requests are welcome. For a large change, please open an is
 
 ## Build and test
 
-Install Blood 0.0.25 and Docker as described in the [README](README.md#install), then:
+You need Docker 25 or newer and [Blood](https://github.com/anomalyco/blood) 0.0.25, which supports macOS 15+ on Apple
+Silicon (with Xcode Command Line Tools) and Linux with Clang 16+.
 
 ```sh
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
+export PATH="$HOME/.blood/bin:$PATH"
+
 blood pkg fetch                          # once, downloads the two libraries
 blood check                              # types and ownership
 blood test                               # unit tests
@@ -21,6 +25,15 @@ Most groups set `CIFORGE_WORKER_IMAGE`, which replaces the default worker, to te
 machine's own tools; on a Mac, a Docker volume plays that machine. `native` tests a Mac's own tools, and only runs there.
 
 `blood guide` explains the language.
+
+## Release
+
+1. Set the version in `package.blood` and `main.blood`, and describe it under `## VERSION` in `CHANGELOG.md`.
+2. After CI passed on `main`: `git tag v0.1.0 && git push origin v0.1.0`.
+
+The Release workflow builds, tests and publishes. The Mac download follows when GitHub has a Mac free. If it doesn't,
+rerun that job, or build it on a Mac: `scripts/pack.sh ./ciforge ciforge-macos-arm64 dist`, then
+`gh release upload v0.1.0 dist/*`.
 
 ## Code layout
 

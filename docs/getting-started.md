@@ -274,7 +274,24 @@ There is no ciforge server. Call `ciforge` from your existing CI. Hosted runners
 [share results between machines](caching.md#share-results-between-machines). A self-hosted runner keeps its own cache. ciforge exits with 0 when everything passed, 1 when a
 step failed, and 2 when it couldn't run.
 
-For example, GitHub Actions with a self-hosted Ubuntu runner that has Docker and ciforge installed:
+For example, on GitHub's own machines, which already have Docker:
+
+```yaml
+name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: curl -fsSL https://raw.githubusercontent.com/kumarrishav/ciforge/main/install.sh | CIFORGE_VERSION=0.1.0 sh
+      - run: ciforge --tag "$GITHUB_SHA"
+```
+
+Or on a self-hosted Ubuntu runner that has Docker and ciforge installed:
 
 ```yaml
 name: CI

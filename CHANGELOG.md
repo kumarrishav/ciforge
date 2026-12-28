@@ -1,8 +1,10 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
-First version.
+First version. It's early: settings may still change before 1.0.
+
+Downloads for Linux (x64, ARM) and macOS 15+ (Apple chip); see the README to install.
 
 - Node.js projects with npm or pnpm, and Maven projects
 - Parallel steps, cached by content, each in its own sandbox

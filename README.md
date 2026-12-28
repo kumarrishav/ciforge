@@ -39,18 +39,14 @@ $ ciforge
 
 ## Install
 
-You need Docker 25 or newer (on a Mac, only to make images), and [Blood](https://github.com/anomalyco/blood) 0.0.25 to build ciforge. Blood supports
-macOS 15+ on Apple Silicon (with Xcode Command Line Tools) and Linux with Clang 16+.
-
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
-export PATH="$HOME/.blood/bin:$PATH"
-
-git clone https://github.com/kumarrishav/ciforge && cd ciforge
-blood pkg fetch
-blood build ciforge.main -o ./ciforge
-sudo ln -s "$PWD/ciforge" /usr/local/bin/ciforge
+curl -fsSL https://raw.githubusercontent.com/kumarrishav/ciforge/main/install.sh | sh
 ```
+
+It runs on macOS 15+ with an Apple chip, and on Linux (x64 and ARM) with glibc 2.34 or newer, such as Ubuntu 22.04 or
+Debian 12. You also need Docker 25 or newer; on a Mac, only to make images. `CIFORGE_VERSION=0.1.0` before `sh` installs
+a certain version, and `CIFORGE_DIR` chooses the folder. The files are also under
+[Releases](https://github.com/kumarrishav/ciforge/releases). To build it yourself, see [Contributing](CONTRIBUTING.md).
 
 ## Use
 
