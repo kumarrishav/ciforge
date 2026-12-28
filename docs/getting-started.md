@@ -95,6 +95,25 @@ There is no ciforge server. Call `ciforge` from your existing CI, ideally on a s
 with an empty cache every time, which removes most of the benefit. ciforge exits with 0 when everything passed, 1 when a
 step failed, and 2 when it couldn't run.
 
+## Reading the output
+
+| Mark | Meaning |
+|---|---|
+| ✓ | Passed. Grey with `cached` means nothing changed, so it didn't run |
+| ⠸ | Running, with its time so far |
+| ○ | Waiting for another step or a free slot |
+| ✗ | Failed |
+| - | Skipped, because something before it failed |
+
+Failed steps are explained at the end: the command, then its output. In a terminal that is the last 60 lines and the path
+of the full log. Every step's latest log is kept in `~/.cache/ciforge/logs`, readable only by you. `-v` prints the output
+of steps that pass as well.
+
+In CI, in pipes and in files, ciforge prints one line when a step ends and shows failed logs in full. If nothing ends for
+30 seconds, it says what is still running.
+
+Color follows the terminal. `NO_COLOR=1` turns it off and `FORCE_COLOR=1` turns it on.
+
 ## Common problems
 
 | Problem | What to do |

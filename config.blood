@@ -35,6 +35,10 @@ pub struct Config {
     pub kind: str = ""
     /// Files no step sees or reruns for, unless its `inputs` name them.
     pub ignore: Vec<str> = ["*.md", "LICENSE*", ".github/**", ".vscode/**", ".idea/**"]
+    /// `[env]` and `[project] pass_env`: for install and every step. `ciforge.env.expand` merges
+    /// them into the steps' own settings.
+    pub env: Vec<str> = []
+    pub pass_env: Vec<str> = []
     pub goals: Vec<str> = ["verify"]
     /// 0 = read it from pom.xml.
     pub java: u64 = 0
@@ -197,6 +201,7 @@ pub fn parse(src: str) -> Config fails { ciforge.Error } {
             for n in entries(val, "project")? {
                 let (nk, nv) = n
                 if nk == "ignore" { c.ignore = texts(nv, "project.ignore")? }
+                else if nk == "pass_env" { c.pass_env = texts(nv, "project.pass_env")? }
                 else if nk == "type" {
                     c.kind = text(nv, "project.type")?
                     if c.kind != "node" && c.kind != "maven" { fail bad("`project.type` must be \"node\" or \"maven\"") }
@@ -211,6 +216,8 @@ pub fn parse(src: str) -> Config fails { ciforge.Error } {
                 else if nk == "jar" { c.jar = text(nv, "maven.jar")? }
                 else { fail bad("unknown setting `maven.$nk`") }
             }
+        } else if k == "env" {
+            c.env = env_table(val, "env")?
         } else if k == "install" {
             c.install = step("install", val)?
         } else if k == "image" {

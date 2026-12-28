@@ -181,21 +181,28 @@ pub fn name_for(root: str, image_id: str) -> str {
     let k = ciforge.Key.new("worker")
     k.add(root)
     k.add(image_id)
-    // bump when the `docker run` options change; the step script is sent along with each step
+    // not for `docker run` options: see OPTIONS. Changing this abandons everyone's volumes
     k.add("options-1")
     let h = k.done()
     "ciforge-${h[0..12].clone()}"
 }
 
+/// Bump when the `docker run` options below change. Older containers are then replaced, and the
+/// volume with their installed dependencies is kept.
+priv const OPTIONS: str = "2"
+
 /// Starts the worker if it isn't running. The first start also asks how big Docker is.
 pub fn ensure(name: str, image: str, root: str, cache: str, jobs: u64) -> Worker needs { std.sys.Process, std.sys.Fs } fails { ciforge.Error } {
     let info = "$cache/worker/$name"
-    let state = ciforge.run(["docker", "inspect", "--type", "container", "--format", "{{.State.Running}}", "$name"], "")?
+    let state = ciforge.run(["docker", "inspect", "--type", "container", "--format", "{{.State.Running}} {{index .Config.Labels \"ciforge.options\"}}", "$name"], "")?
     let known = ciforge.read_opt(info)
-    if !ciforge.succeeded(state) || known.is_none() {
+    let current = state.stdout.trim().ends_with(" $OPTIONS")
+    if !ciforge.succeeded(state) || !current || known.is_none() {
         let _ = ciforge.run(["docker", "rm", "-f", "$name"], "")?
         let r = ciforge.run([
-            "docker", "run", "-d", "--init", "--name", "$name", "--label", "ciforge.root=$root",
+            "docker", "run", "-d", "--init", "--name", "$name", "--label", "ciforge.root=$root", "--label", "ciforge.options=$OPTIONS",
+            // Docker Desktop has this name already; Docker on Linux needs it added
+            "--add-host", "host.docker.internal:host-gateway",
             "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "--security-opt", "seccomp=unconfined",
             "-v", "$name:/w", "-v", "$cache:/host", "$image", "sleep", "infinity",
         ], "")?
@@ -209,7 +216,7 @@ pub fn ensure(name: str, image: str, root: str, cache: str, jobs: u64) -> Worker
         ciforge.write_atomic(info, "w", std.bytes.of_str(probe.stdout.trim()))?
         return Worker { name: name.clone(), jobs: pick_jobs(probe.stdout, jobs) }
     }
-    if state.stdout.trim() != "true" {
+    if !state.stdout.starts_with("true") {
         let r = ciforge.run(["docker", "start", "$name"], "")?
         if !ciforge.succeeded(r) { fail ciforge.Error { what: "cannot restart the worker container:\n${r.stderr.trim()}" } }
     }

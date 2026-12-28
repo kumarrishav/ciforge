@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end checks against real Docker. Usage: tests/e2e.sh [group...]
 # Groups: steps image pnpm push maven. Each uses its own folder, cache and worker.
-set -uo pipefail
+set -uo pipefail; esc=$'\033'
 here=$(cd "$(dirname "$0")/.." && pwd); bin=$here/ciforge
 groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven)
 if [ ${#groups[@]} -gt 1 ]; then
@@ -9,7 +9,7 @@ if [ ${#groups[@]} -gt 1 ]; then
   rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc
 fi
 g=${groups[0]}; T=$(mktemp -d "${TMPDIR:-/tmp}/ciforge-e2e.XXXXXX"); P=$T/p; mkdir -p "$P"
-export CIFORGE_CACHE=$T/cache; fails=0; img=cf-e2e-$g
+unset FORCE_COLOR NO_COLOR GITHUB_ACTIONS; export CIFORGE_CACHE=$T/cache; fails=0; img=cf-e2e-$g
 cleanup() {
   "$bin" clean -C "$P" >/dev/null 2>&1
   [ "$g" = push ] && docker rm -f cf-e2e-registry >/dev/null 2>&1
@@ -29,9 +29,9 @@ app() {
 case $g in
 steps)
   app '{"lint":"echo linting","test":"test -f a.js","build":"mkdir -p dist && cp a.js dist/","start":"node dist/a.js"}'
-  run; ok "default steps pass" '[ $code = 0 ] && has "+ build"'
+  run; ok "default steps pass" '[ $code = 0 ] && has "✓ build"'
   run; ok "second run is fully cached" '[ $code = 0 ] && has " 0 ran"'
-  echo '// x' >> "$P/a.js"; run; ok "an edit reruns steps" 'has "+ build" && has "+ image"'
+  echo '// x' >> "$P/a.js"; run; ok "an edit reruns steps" 'has " 0 cached"'
   echo '# docs' > "$P/README.md"; run; echo 'more' >> "$P/README.md"; run
   ok "a README edit reruns nothing" '[ $code = 0 ] && has " 0 ran"'
   printf '[step.docs]\nrun = "cat README.md"\ninputs = ["*.md"]\n[step.test]\nrun = "cat README.md"\n' > "$P/ciforge.toml"
@@ -46,7 +46,10 @@ steps)
   run test; ok "needs passes files along" '[ $code = 0 ]'
   printf '[step.lint]\nrun = "echo broken; exit 3"\n' > "$P/ciforge.toml"
   run; ok "a failure stops the image and shows the log" '[ $code = 1 ] && has "| broken" && has "- image"'
-  run; ok "failures are never cached" '[ $code = 1 ] && has "x lint"'
+  ok "logs are kept, and private" '[ "$(cat "$CIFORGE_CACHE"/logs/*/lint.log)" = broken ] && [ "$(ls -ld "$CIFORGE_CACHE/logs" | cut -c1-10)" = drwx------ ]'
+  ok "piped output has no escape codes" '! grep -q "$esc" <<<"$out"'
+  FORCE_COLOR=1 run; ok "color can be forced" 'grep -q "$esc" <<<"$out"'
+  run; ok "failures are never cached" '[ $code = 1 ] && has "✗ lint"'
   printf '[step.lint]\nrun = "sleep 60"\ntimeout = 1\n' > "$P/ciforge.toml"
   run lint; ok "timeout" '[ $code = 1 ] && has "stopped after 1s"'
   printf '[step.lint]\nrun = "true"\noutputs = ["nope"]\n' > "$P/ciforge.toml"
@@ -54,6 +57,19 @@ steps)
   printf '[step.lint]\nrun = "echo token=$SECRET"\npass_env = ["SECRET"]\n' > "$P/ciforge.toml"
   SECRET=s1 run -v lint; ok "pass_env" 'has token=s1'
   SECRET=s2 run -v lint; ok "pass_env changes the key" 'has token=s2'
+  printf '[step.lint]\nrun = "echo $APP_ONE-$APP_TWO-$OTHER-; command -v node; echo home=$HOME"\npass_env = ["APP_*"]\n' > "$P/ciforge.toml"
+  APP_ONE=1 APP_TWO=2 OTHER=3 run -v lint; ok "pass_env takes a pattern" 'has "1-2--"'
+  sed -i.bak 's/APP_\*/*/' "$P/ciforge.toml"
+  APP_ONE=1 APP_TWO=2 OTHER=3 run -v lint; ok "pass_env * passes the shell but keeps the container's own PATH and HOME" 'has "1-2-3-" && has /usr/local/bin/node && has "home=/tmp"'
+  APP_ONE=1 APP_TWO=2 OTHER=3 SHLVL=9 TERM_SESSION_ID=new run lint; ok "a new terminal window doesn't defeat the cache" 'has "lint         cached"'
+  printf '[step.lint]\nrun = "true"\npass_env = ["NOT_SET_ANYWHERE"]\n' > "$P/ciforge.toml"
+  run lint; ok "an unset variable gives a warning" '[ $code = 0 ] && has NOT_SET_ANYWHERE && has warning'
+  printf '[project]\npass_env = ["APP_*"]\n[env]\nMODE = "all"\nLEVEL = "all"\n[step.lint]\nrun = "echo lint-$APP_ONE-$MODE-$LEVEL-"\n[step.lint.env]\nLEVEL = "own"\n' > "$P/ciforge.toml"
+  sed -i.bak 's/"test":"[^"]*"/"test":"echo test-$APP_ONE-$MODE-$LEVEL-"/' "$P/package.json"
+  APP_ONE=1 run -v lint test; ok "global variables reach every step, and a step's own win" 'has lint-1-all-own- && has test-1-all-all-'
+  APP_ONE=2 run -v lint test; ok "a global variable's new value reruns the steps" 'has lint-2-all-own- && has test-2-all-all-'
+  printf '[step.lint]\nrun = "getent hosts host.docker.internal"\n' > "$P/ciforge.toml"
+  run lint; ok "steps can find the host machine" '[ $code = 0 ]'
   run clean; root=$(cd "$P" && pwd -P)
   ok "clean removes the worker and its volume" 'has "removed worker" && [ -z "$(docker ps -aq --filter "label=ciforge.root=$root")" ] && [ ! -d "$CIFORGE_CACHE/blobs" ]'
   ;;
@@ -82,7 +98,7 @@ push)
   app '{"start":"node a.js"}'
   docker run -d --name cf-e2e-registry -p 127.0.0.1:38555:5000 registry:2 >/dev/null 2>&1
   printf '[image]\nname = "localhost:38555/%s"\n' "$img" > "$P/ciforge.toml"
-  sleep 1; run --push --tag v1; ok "push" '[ $code = 0 ] && has "+ push"'
+  sleep 1; run --push --tag v1; ok "push" '[ $code = 0 ] && has "✓ push"'
   docker rmi -f "localhost:38555/$img:v1" >/dev/null 2>&1
   out+=$(docker run --rm "localhost:38555/$img:v1" 2>&1); ok "the pushed image pulls and runs" 'has "hello nobody 1000"'
   ;;

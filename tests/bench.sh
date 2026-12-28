@@ -25,7 +25,7 @@ usual() {
   docker build -q -t cf-bench-base -f "$T/Dockerfile" "$T/ctx" >/dev/null; d=$(ms)
   echo "usual    $((d-a))ms  (install $((b-a)), scripts $((c-b)), docker build $((d-c)))"
 }
-forge() { local a b; a=$(ms); CIFORGE_CACHE=$T/c "$here/ciforge" -C "$T/p" --tag bench > "$T/log" || { cat "$T/log"; exit 1; }; b=$(ms); echo "ciforge  $((b-a))ms  ($(grep -E '^  \+' "$T/log" | awk '{printf "%s %s, ",$2,$3}' | sed 's/, $//'))"; }
+forge() { local a b; a=$(ms); CIFORGE_CACHE=$T/c "$here/ciforge" -C "$T/p" --tag bench > "$T/log" || { cat "$T/log"; exit 1; }; b=$(ms); echo "ciforge  $((b-a))ms  ($(grep -E '^  ✓ .*s$' "$T/log" | awk '{printf "%s %s, ",$2,$3}' | sed 's/, $//'))"; }
 echo "first run (cold for both)"; usual; forge
 for i in $(seq "$n"); do echo "// $i" >> "$T/p/src/cart.ts"; echo "edit $i"; if [ $((i%2)) = 1 ]; then usual; forge; else forge; usual; fi; done
 echo "nothing changed"; forge; forge

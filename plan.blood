@@ -130,9 +130,9 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
         let configured = false
         for s in c.steps { if s.name == name { configured = true } }
         if configured { continue }
-        if maven { cfgs.push(ciforge.config.StepCfg { name: name.clone() }) }
+        if maven { cfgs.push(ciforge.config.StepCfg { name: name.clone(), env: c.env.clone(), pass_env: c.pass_env.clone() }) }
         else if p.script(name) is .Some(body) {
-            if !is_placeholder(body) { cfgs.push(ciforge.config.StepCfg { name: name.clone() }) }
+            if !is_placeholder(body) { cfgs.push(ciforge.config.StepCfg { name: name.clone(), env: c.env.clone(), pass_env: c.pass_env.clone() }) }
         }
     }
     for s in c.steps { if s.enabled { cfgs.push(s.clone()) } }

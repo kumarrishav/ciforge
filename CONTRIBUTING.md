@@ -13,6 +13,7 @@ blood test                               # unit tests
 blood build ciforge.main -o ./ciforge
 tests/e2e.sh                             # real pipelines in Docker; needs npm for the pnpm group
 tests/e2e.sh steps                       # one group: steps, image, pnpm, push or maven
+tests/screen.py 80 30 3 ./ciforge -C examples/node-api   # what a terminal shows after 3s and at the end
 tests/bench.sh                           # compare with npm ci plus docker build
 ```
 
@@ -29,6 +30,8 @@ tests/bench.sh                           # compare with npm ci plus docker build
 | `engine.blood` | Schedules and runs steps |
 | `worker.blood` | The worker container and the sandbox script |
 | `image.blood` | Image layers, config and manifest |
+| `ui.blood` | Live view, plain output and color |
+| `env.blood` | Which shell variables a step gets |
 | `glob.blood`, `util.blood` | Patterns, hashing, processes |
 
 ## Please keep

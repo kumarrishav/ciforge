@@ -23,6 +23,8 @@ pub struct Context {
     pub builder: str
     pub run_tag: str
     pub save: bool
+    /// Where full step logs go.
+    pub logs: str
 }
 
 priv struct Work { at: u64, needs: Vec<Entry> }
@@ -35,7 +37,10 @@ pub struct Report {
     pub cached: u64 = 0
     /// Longest chain of steps that had to run one after another.
     pub critical_ms: u64 = 0
+    pub failures: Vec<Failure> = []
 }
+
+pub struct Failure { pub name: str, pub cmd: str, pub log: str, pub path: str }
 
 pub fn load_entry(cache: str, key: str) -> Option<Entry> needs { std.sys.Fs } {
     let text = ciforge.read_opt("$cache/steps/$key") ?? return .None
@@ -149,21 +154,19 @@ priv fn perform(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan,
     }
 }
 
-priv fn line(mark: str, name: str, note: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("  $mark ${ciforge.pad(name, 12)} $note\n") ?? ()
-}
-
-priv fn indent(log: str) -> str {
-    let out = ""
-    for l in log.trim().split("\n") { out.push("    | $l\n") }
-    out
-}
-
 /// `hits[i]` is the cached result of step i, if any.
-pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits: Vec<Option<Entry>>, wanted: Vec<bool>, verbose: bool) -> Report
+pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits: Vec<Option<Entry>>, wanted: Vec<bool>, look: ciforge.ui.Look, verbose: bool) -> Report
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let n = plan.steps.len()
     let r = Report {}
+    // only steps that matter this time get a row
+    let names: Vec<str> = []
+    let row: Vec<u64> = []
+    for i in 0..n {
+        row.push(names.len())
+        if wanted[i] { names.push(plan.steps[i].name.clone()) }
+    }
+    let ui = ciforge.ui.Screen.new(look, names)
     let entries: Vec<Option<Entry>> = []
     let state: Vec<u64> = [] // 0 waiting, 1 running, 2 passed, 3 failed or skipped, 4 not needed
     let finish: Vec<u64> = Vec.filled<u64>(n, 0)
@@ -173,7 +176,7 @@ pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits
         else if hits[i].is_some() {
             state.push(2)
             r.cached += 1
-            line("=", plan.steps[i].name, "cached")
+            ui.set(row[i], .Cached, "", ciforge.now_ms())
         } else { state.push(0) }
     }
     let ready = std.sync.Channel.unbounded<Work>()
@@ -201,17 +204,23 @@ pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits
                 }
                 if blocked {
                     state[i] = 3
-                    line("-", plan.steps[i].name, "skipped")
+                    ui.set(row[i], .Skipped, "", ciforge.now_ms())
                 } else if go && r.ok {
                     let have: Vec<Entry> = []
                     for d in plan.steps[i].needs { if entries[d] is .Some(e) { have.push(e.clone()) } }
                     state[i] = 1
                     running += 1
+                    ui.set(row[i], .Running, "", ciforge.now_ms())
                     let _ = ready.send(Work { at: i, needs: have })
                 }
             }
             if running == 0 { break }
-            let d = done.recv() ?? break
+            ui.draw(ciforge.now_ms())
+            let d = match done.recv_timeout(100000000) {
+                .Ok(x) => x,
+                .Err(.Timeout) => continue,
+                .Err(.Closed) => break,
+            }
             running -= 1
             let s = plan.steps[d.at].clone()
             r.ran += 1
@@ -219,10 +228,12 @@ pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits
             for x in s.needs { start = std.num.max(start, finish[x]) }
             finish[d.at] = start + d.ms
             r.critical_ms = std.num.max(r.critical_ms, finish[d.at])
+            let path = "${c.logs}/${s.name}.log"
+            let kept = try { ciforge.write_atomic(path, c.run_tag, std.bytes.of_str(d.log))?; true } catch { ciforge.Error { .. } => false }
             if d.ok {
                 state[d.at] = 2
-                line("+", s.name, ciforge.show_ms(d.ms))
-                if verbose { std.sys.Stdio.write_out(indent(d.log)) ?? () }
+                ui.set(row[d.at], .Passed, ciforge.show_ms(d.ms), ciforge.now_ms())
+                if verbose { std.sys.Stdio.write_out(look.log(d.log, 0)) ?? () }
                 // the install lives in the worker; host-side builders keep their own cache
                 if c.save && s.kind != .Install && (s.kind == .Script || c.builder == "native") {
                     try { ciforge.write_atomic("${c.cache}/steps/${s.key}", c.run_tag, std.bytes.of_str(std.json.encode<Entry>(d.entry)))? } catch {
@@ -233,14 +244,15 @@ pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits
             } else {
                 state[d.at] = 3
                 r.ok = false
-                line("x", s.name, "failed after ${ciforge.show_ms(d.ms)}: ${s.cmd}")
-                std.sys.Stdio.write_out(indent(d.log)) ?? ()
+                ui.set(row[d.at], .Failed, "failed after ${ciforge.show_ms(d.ms)}", ciforge.now_ms())
+                r.failures.push(Failure { name: s.name.clone(), cmd: s.cmd.clone(), log: d.log.clone(), path: if kept { path } else { "" } })
             }
         }
         ready.close()
         let _ = crew.join()
     }
-    for i in 0..n { if state[i] == 0 { line("-", plan.steps[i].name, "skipped") } }
+    for i in 0..n { if state[i] == 0 { ui.set(row[i], .Skipped, "", ciforge.now_ms()) } }
+    ui.draw(ciforge.now_ms())
     std.sync.Channel.close_drain(move ready) { move _w => () }
     std.sync.Channel.close_drain(move done) { move _d => () }
     r

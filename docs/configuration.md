@@ -8,9 +8,23 @@
 |---|---|---|
 | `type` | from the files | `"node"` or `"maven"`. Needed only when the folder has both |
 | `ignore` | `["*.md", "LICENSE*", ".github/**", ".vscode/**", ".idea/**"]` | Files that trigger nothing. Your list replaces the default |
+| `pass_env` | none | Variables from your shell for install and every step. [See below](#variables-from-your-shell) |
 
 Ignored files are also absent while steps run, so a step that reads one fails instead of passing on an old result.
 A step's `inputs` can still name them.
+
+## `[env]`
+
+Variables with fixed values for install and every step:
+
+```toml
+[env]
+LOG_LEVEL = "error"
+```
+
+A step's own `env` and `pass_env` win over `[env]`, and `[env]` wins over `[project] pass_env`. None of these go into the
+image: use `[image.env]` for that. Don't set `NODE_ENV = "production"` here, because npm and pnpm would then skip dev
+dependencies.
 
 ## `[node]`
 
@@ -42,11 +56,37 @@ Changes a standard step, or adds a new one.
 | `inputs` | every file that isn't ignored | Only these files, plus `package.json` or `pom.xml`, exist in the step |
 | `outputs` | everything for `build`, else none | Files or folders to keep. They go into the image |
 | `env` | none | Table of variables |
-| `pass_env` | none | Variables to take from your environment, such as `["NPM_TOKEN"]` |
+| `pass_env` | none | Variables to take from your shell: names, patterns like `"APP_*"`, or `"*"`. See below |
 | `timeout` | 600 | Seconds |
 | `enabled` | `true` | `false` removes the step |
 
-Patterns: `*` and `?` stay within one folder, `**` crosses folders, a folder name means everything in it, and `!pattern`
+### Variables from your shell
+
+Steps see only the variables you list. ciforge warns when one isn't set, and `ciforge plan` shows the names each step gets.
+
+| `pass_env` entry | Passes |
+|---|---|
+| `"DATABASE_URL"` | That variable |
+| `"APP_*"` | Every variable starting with `APP_` |
+| `"*"` | Everything, except variables that belong to your machine or your terminal window |
+
+Patterns never pass variables that would break the container, such as `PATH`, `HOME`, `TMPDIR`, `JAVA_HOME`, `LANG`,
+`MAVEN_ARGS` and `npm_config_*`. `"*"` also leaves out ones that change with every terminal or CI run, such as `TERM_*`,
+`SSH_*` and `GITHUB_*`. To pass one of these anyway, write its exact name. The full lists are in `env.blood`.
+
+A step reruns when any variable it gets changes, so `"*"` means more reruns. It also shows all your tokens to every
+script and package in that step. Prefer names or a prefix.
+
+To give variables to every step, use `[project] pass_env`. Keep secrets on the steps that need them.
+
+In GitHub Actions, secrets aren't in the shell until the workflow puts them there with `env:`.
+
+### Services on the host machine
+
+Inside a step, `localhost` is the container. Use `host.docker.internal` to reach the machine that runs ciforge. On Linux
+the service has to accept connections from Docker's network, not only from `127.0.0.1`.
+
+File patterns: `*` and `?` stay within one folder, `**` crosses folders, a folder name means everything in it, and `!pattern`
 takes files out again.
 
 Node.js install steps always run before your steps. For Maven, `verify` can be changed the same way, but the image needs it
@@ -88,9 +128,9 @@ ciforge [run|plan|stop|clean|help] [options] [step...]
 | `--tag TAG` | Tag to use instead of `latest` |
 | `--jobs N` | Steps to run at once |
 | `--no-cache` | Run every step |
-| `-v` | Show the output of steps that pass |
+| `-v` | Show the output of steps that pass, without the live view |
 
 `stop` removes the project's worker container and keeps its caches. `clean` also deletes its volume, and the cache of all
 projects.
 
-The cache is in `~/.cache/ciforge`; set `CIFORGE_CACHE` to move it.
+The cache is in `~/.cache/ciforge`; set `CIFORGE_CACHE` to move it. `NO_COLOR` and `FORCE_COLOR` control color.

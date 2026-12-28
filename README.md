@@ -5,23 +5,28 @@
 A fast CI engine for Node.js and Maven projects. Run one command in your project: it installs, lints, tests and builds
 in Linux containers, skips everything that hasn't changed, and ends with a Docker image.
 
+Partway through a run, and at the end:
+
 ```console
 $ ciforge
-  = prod-deps    cached
-  + install      80ms
-  + test         2.1s
-  + lint         4.1s
-  + build        4.9s
-  + image        283ms
+  ✓ install      114ms
+  ⠸ lint         2.0s
+  ✓ test         1.4s
+  ⠸ build        2.0s
+  ⠸ prod-deps    2.0s
+  ○ image        waiting
+```
 
-passed in 5.6s: 5 ran, 1 cached
-image node-api:latest
+```console
+✓ passed in 3.8s: 6 ran, 0 cached
+  image node-api:latest
 ```
 
 - **No config needed.** Steps come from `package.json` scripts or `pom.xml`.
 - **Parallel by default.** Steps start as soon as what they need has passed.
 - **Cached by content.** A step whose inputs didn't change doesn't run. README edits trigger nothing.
 - **No `docker build`.** ciforge writes image layers itself and hands Docker only the new ones.
+- **Clear output.** Live timers in a terminal, plain lines in CI, and errors at the end where you can find them.
 - **Everything can be replaced.** Any command, the images, or the whole Docker step.
 
 > [!WARNING]

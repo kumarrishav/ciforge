@@ -95,6 +95,13 @@ priv fn image_name(pkg: str) -> str {
     if out.is_empty() { "app" } else { out }
 }
 
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    if exists(path) { return }
+    try { std.sys.Fs.create_dir_mode(path, 448)? } catch {
+        std.sys.IoError { .. } => { if !exists(path) { fail Error { what: "cannot create $path" } } }
+    }
+}
+
 priv fn image_tags(c: ciforge.config.Config, p: ciforge.project.Project, o: Opts) -> Vec<str> {
     let name = if c.image.name.is_empty() { image_name(p.name) } else { c.image.name.clone() }
     // a colon after the last slash is a tag; one before it is a registry port
@@ -133,6 +140,7 @@ priv fn show_plan(plan: ciforge.plan.Plan, c: ciforge.config.Config, tags: Vec<s
         for n in s.needs { after.push(plan.steps[n].name.clone()) }
         out.push("  ${pad(s.name, 12)} ${s.cmd}\n")
         if !after.is_empty() { out.push("  ${pad("", 12)}   after ${std.text.join(after, ", ")}\n") }
+        if !s.pass_env.is_empty() { out.push("  ${pad("", 12)}   takes from your shell: ${std.text.join(s.pass_env, ", ")}\n") }
         if s.collect == "all" { out.push("  ${pad("", 12)}   keeps every file it writes\n") }
         if s.collect == "jar" { out.push("  ${pad("", 12)}   keeps the runnable jar, split into dependencies and your classes\n") }
         if s.collect == "list" { out.push("  ${pad("", 12)}   keeps ${std.text.join(s.outputs, ", ")}\n") }
@@ -146,7 +154,7 @@ priv fn show_plan(plan: ciforge.plan.Plan, c: ciforge.config.Config, tags: Vec<s
     std.sys.Stdio.write_out(out) ?? ()
 }
 
-priv fn main_run(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Error } {
     let t0 = now_ms()
     let root = ciforge.project.resolve(o.dir)?
     let cache = cache_root()?
@@ -154,7 +162,7 @@ priv fn main_run(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
     if o.cmd == "clean" {
         stop(root, true)?
         // only folders ciforge made: CIFORGE_CACHE might point somewhere shared
-        for d in ["src", "blobs", "steps", "tmp", "bases", "worker"] {
+        for d in ["src", "blobs", "steps", "tmp", "bases", "worker", "logs"] {
             let _ = try { std.sys.Fs.remove_tree("$cache/$d")? } catch { std.sys.IoError { .. } => () }
         }
         return 0
@@ -162,6 +170,9 @@ priv fn main_run(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
     let c = ciforge.config.parse(read_opt("$root/ciforge.toml") ?? "")?
     let p = ciforge.project.open(root, c)?
     c.settle(p.pm, p.java)
+    // an [install] table means nothing to Maven
+    if p.pm == "maven" { c.install.pass_env = [] }
+    for w in ciforge.env.expand(mut c) { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} $w") }
     let tags = image_tags(c, p, o)
     let start = if c.image.cmd.is_empty() { ciforge.plan.start_cmd(p) } else { c.image.cmd.clone() }
     if o.cmd == "plan" {
@@ -214,10 +225,14 @@ priv fn main_run(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             for d in plan.steps[i].needs { wanted[d] = true }
         }
     }
-    let worker = ciforge.worker.Worker { name: ciforge.worker.name_for(p.root, infos[0].id), jobs: 1 }
+    let worker_name = ciforge.worker.name_for(p.root, infos[0].id)
+    let worker = ciforge.worker.Worker { name: worker_name.clone(), jobs: 1 }
     let owner = "0:0"
     if misses {
         for d in ["src", "blobs", "steps", "tmp", "bases"] { mkdirs("$cache/$d")? }
+        // logs can hold whatever a step printed, so they are for this user only
+        private_dir("$cache/logs")?
+        private_dir("$cache/logs/$worker_name")?
         let ids = run(["id", "-u"], "")?
         owner = "${ids.stdout.trim()}:0"
         worker = ciforge.worker.ensure(worker.name, c.worker_image, p.root, cache, if o.jobs > 0 { o.jobs } else { c.jobs })?
@@ -225,13 +240,21 @@ priv fn main_run(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
     let ctx = ciforge.engine.Context {
         root: p.root.clone(), cache: cache.clone(), worker, owner, base_name: c.image.base.clone(), base_id: infos[1].id.clone(), arch: infos[1].arch.clone(),
         tags: tags.clone(), settings: ciforge.image.Settings { cmd: start.clone(), env: c.image.env.clone(), user: c.image.user.clone() }, builder: c.image.builder.clone(),
-        run_tag: "r${std.sys.Process.pid()}-$t0", save: true,
+        run_tag: "r${std.sys.Process.pid()}-$t0", save: true, logs: "$cache/logs/${worker_name}",
     }
     let t1 = now_ms()
-    let r = ciforge.engine.run(ctx, p, plan, hits, wanted, o.verbose)
+    let r = ciforge.engine.run(ctx, p, plan, hits, wanted, look, o.verbose)
     let t2 = now_ms()
     if !r.ok {
-        std.sys.Stdio.write_out("\nfailed in ${show_ms(t2 - t0)}\n") ?? ()
+        let out = ""
+        for f in r.failures {
+            out.push("\n${look.paint(.Red, "✗ ${f.name} failed")}  ${look.paint(.Grey, f.cmd)}\n")
+            // a CI machine is gone afterwards, so there the whole log goes on screen
+            out.push(look.log(f.log, if look.live { 60 } else { 0 }))
+            if look.live && !f.path.is_empty() { out.push("    ${look.paint(.Grey, "full log: ${f.path}")}\n") }
+        }
+        out.push("\n${look.paint(.Red, "✗ failed")} in ${show_ms(t2 - t0)}\n")
+        std.sys.Stdio.write_out(out) ?? ()
         return 1
     }
     let img = plan.index("image")
@@ -241,24 +264,25 @@ priv fn main_run(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
         for t in tags {
             let done = run(["docker", "push", "-q", "$t"], "")?
             if !succeeded(done) { fail Error { what: "cannot push $t:\n${done.stderr.trim()}" } }
-            std.sys.Stdio.write_out("  + ${pad("push", 12)} $t\n") ?? ()
+            std.sys.Stdio.write_out("  ${look.paint(.Green, "✓")} ${pad("push", 12)} $t\n") ?? ()
         }
     }
     let total = now_ms() - t0
-    std.sys.Stdio.write_out("\npassed in ${show_ms(total)}: ${r.ran} ran, ${r.cached} cached") ?? ()
+    std.sys.Stdio.write_out("\n${look.paint(.Green, "✓ passed")} in ${show_ms(total)}: ${r.ran} ran, ${r.cached} cached") ?? ()
     if o.verbose { std.sys.Stdio.write_out(" (setup ${show_ms(t1 - t0)}, longest chain ${show_ms(r.critical_ms)}, jobs ${ctx.worker.jobs})") ?? () }
-    if built { std.sys.Stdio.write_out("\nimage ${std.text.join(tags, ", ")}") ?? () }
+    if built { std.sys.Stdio.write_out("\n  image ${look.paint(.Bold, std.text.join(tags, ", "))}") ?? () }
     std.sys.Stdio.write_out("\n") ?? ()
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Tty } {
     provide { std.tasks.PoolTasks } {
         try {
             let o = parse_args(std.os.args())?
             if o.cmd == "help" { std.sys.Stdio.write_out(HELP) ?? (); return 0 }
             if o.cmd == "version" { std.sys.Stdio.write_out("ciforge 0.1.0\n") ?? (); return 0 }
-            main_run(o)?
+            let look = ciforge.ui.Look.detect(o.verbose)
+            main_run(o, look)?
         } catch {
             Error { what } => {
                 std.sys.Stdio.eprintln("ciforge: $what")

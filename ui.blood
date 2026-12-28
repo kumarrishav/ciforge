@@ -1,0 +1,180 @@
+/// What the user sees while steps run. On a terminal, a block of lines that redraws in place;
+/// anywhere else (CI logs, files, pipes), one plain line per event.
+namespace ciforge.ui
+
+@derive(Copy, Eq)
+pub enum Status { Waiting, Running, Passed, Cached, Failed, Skipped }
+
+@derive(Copy, Eq)
+pub enum Color { Red, Green, Yellow, Cyan, Grey, Bold }
+
+pub struct Row {
+    pub name: str
+    pub status: Status = Status.Waiting
+    pub note: str = ""
+    /// When it started, or 0.
+    pub since: u64 = 0
+}
+
+pub struct Look { pub color: bool = false, pub live: bool = false, pub width: u64 = 80, pub height: u64 = 24 }
+
+pub struct Screen {
+    pub look: Look
+    pub rows: Vec<Row> = []
+    /// Lines of the block now on screen.
+    priv drawn: u64 = 0
+    priv frame: u64 = 0
+    /// Plain output: when we last said something, so a long step doesn't look stuck.
+    priv spoke: u64 = 0
+}
+
+/// Color: https://no-color.org, then FORCE_COLOR, then "is this a terminal or GitHub's log?".
+pub fn choose_color(tty: bool, no_color: str, force: str, term: str, github: bool) -> bool {
+    if !no_color.is_empty() { return false }
+    if !force.is_empty() { return force != "0" }
+    (tty && term != "dumb") || github
+}
+
+priv fn window() -> std.sys.Winsize needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Tty.winsize(fd)?
+}
+
+pub fn Look.detect(verbose: bool) -> Look needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    let tty = std.sys.Stdio.is_tty(1)
+    let term = std.sys.Env.var("TERM") ?? ""
+    let color = choose_color(tty, std.sys.Env.var("NO_COLOR") ?? "", std.sys.Env.var("FORCE_COLOR") ?? "", term, std.sys.Env.var("GITHUB_ACTIONS").is_some())
+    let look = Look { color }
+    // step logs are printed in between with -v, which a redrawn block would overwrite
+    if tty && term != "dumb" && !verbose && std.sys.Env.var("CI").is_none() {
+        let found = try window()
+        if found is .Ok(size) {
+            look.live = size.cols > 39
+            look.width = size.cols.to_u64()
+            look.height = size.rows.to_u64()
+        }
+    }
+    look
+}
+
+pub fn Look.paint(l: Look, c: Color, text: str) -> str {
+    if !l.color { return text.clone() }
+    let code = match c { .Red => "31", .Green => "32", .Yellow => "33", .Cyan => "36", .Grey => "90", .Bold => "1" }
+    "\x1b[${code}m$text\x1b[0m"
+}
+
+/// At most `width` characters, never cutting one in half.
+priv fn fit(text: str, width: u64) -> str {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        if text.is_char_boundary(i) {
+            if n == width { return text[0..i].clone() }
+            n += 1
+        }
+    }
+    text.clone()
+}
+
+pub fn Look.row(l: Look, r: Row, now: u64, frame: u64) -> str {
+    let spin: Vec<str> = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    let (mark, color) = match r.status {
+        .Waiting => ("○", Color.Grey),
+        .Running => (if l.live { spin[frame % spin.len()].clone() } else { "▸" }, Color.Cyan),
+        .Passed => ("✓", Color.Green),
+        .Cached => ("✓", Color.Grey),
+        .Failed => ("✗", Color.Red),
+        .Skipped => ("-", Color.Grey),
+    }
+    let note = match r.status {
+        .Waiting => "waiting",
+        .Running => ciforge.show_ms((now - std.num.min(now, r.since)) / 100 * 100),
+        .Cached => "cached",
+        .Skipped => "skipped",
+        _ => r.note.clone(),
+    }
+    let name = ciforge.pad(r.name, 12)
+    // two spaces, mark, space, name, space
+    let used = name.len() + 5
+    note = fit(note, if l.width > used { l.width - used } else { 0 })
+    let quiet = r.status == .Waiting || r.status == .Cached || r.status == .Skipped
+    if quiet { return "  ${l.paint(.Grey, "$mark $name $note")}" }
+    "  ${l.paint(color, mark)} $name ${if r.status == .Failed { l.paint(.Red, note) } else { l.paint(.Grey, note) }}"
+}
+
+pub fn Screen.new(look: Look, names: Vec<str>) -> Screen {
+    let s = Screen { look: look.clone() }
+    for n in names { s.rows.push(Row { name: n.clone() }) }
+    // a block taller than the window can't be redrawn in place
+    if s.rows.len() + 2 > look.height { s.look.live = false }
+    s
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) ?? () }
+
+/// Records a change. Plain output prints it now; a live block shows it on the next `draw`.
+pub fn Screen.set(mut s: Screen, i: u64, status: Status, note: str, now: u64) needs { std.sys.Stdio } {
+    s.rows[i].status = status
+    s.rows[i].note = note.clone()
+    if status == .Running { s.rows[i].since = now }
+    if !s.look.live && status != .Running && status != .Waiting {
+        say("${s.look.row(s.rows[i], now, 0)}\n")
+        s.spoke = now
+    }
+}
+
+/// Call about ten times a second.
+pub fn Screen.draw(mut s: Screen, now: u64) needs { std.sys.Stdio } {
+    if !s.look.live {
+        if s.spoke == 0 { s.spoke = now }
+        if now - std.num.min(now, s.spoke) >= 30000 {
+            for r in s.rows { if r.status == .Running { say("${s.look.row(r, now, 0)}, still running\n") } }
+            s.spoke = now
+        }
+        return
+    }
+    let out = ""
+    if s.drawn > 0 { out.push("\x1b[${s.drawn}A") }
+    // clear to the end of each line after writing it, so nothing flickers
+    for r in s.rows { out.push("${s.look.row(r, now, s.frame)}\x1b[K\n") }
+    s.drawn = s.rows.len()
+    s.frame += 1
+    say(out)
+}
+
+/// A step's log, indented. `limit` 0 means all of it; otherwise the last lines, which is where
+/// Maven, npm and test runners put the reason.
+pub fn Look.log(l: Look, log: str, limit: u64) -> str {
+    let lines = log.trim().split("\n")
+    let from = if limit > 0 && lines.len() > limit { lines.len() - limit } else { 0 }
+    let out = ""
+    if from > 0 { out.push("    ${l.paint(.Grey, "... $from earlier lines are in the full log")}\n") }
+    let bar = l.paint(.Grey, "|")
+    for i in from..lines.len() { out.push("    $bar ${lines[i]}\n") }
+    out
+}
+
+test "color choice" {
+    assert choose_color(true, "", "", "xterm", false)
+    assert !choose_color(false, "", "", "xterm", false)
+    assert !choose_color(true, "1", "1", "xterm", true)
+    assert !choose_color(true, "", "", "dumb", false)
+    assert choose_color(false, "", "1", "", false)
+    assert !choose_color(true, "", "0", "xterm", false)
+    assert choose_color(false, "", "", "", true)
+}
+
+test "rows" {
+    let plain = Look {}
+    assert plain.row(Row { name: "lint", status: .Passed, note: "2.1s" }, 0, 0) == "  ✓ lint         2.1s"
+    assert plain.row(Row { name: "lint", status: .Running, since: 1000 }, 4250, 0) == "  ▸ lint         3.2s"
+    assert Look { color: true }.row(Row { name: "a", status: .Passed, note: "x" }, 0, 0).contains("\x1b[32m✓\x1b[0m")
+    // a line that wrapped would break the redraw
+    assert Look { width: 24 }.row(Row { name: "lint", status: .Failed, note: "ééééééééééé" }, 0, 0) == "  ✗ lint         ééééééé"
+}
+
+test "long logs keep the end" {
+    let l = Look {}
+    assert l.log("a\nb\nc", 0) == "    | a\n    | b\n    | c\n"
+    assert l.log("a\nb\nc", 1) == "    ... 2 earlier lines are in the full log\n    | c\n"
+}
