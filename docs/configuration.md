@@ -102,13 +102,22 @@ or `0`. A variable that isn't set is empty. `pass_env` isn't needed for `if`, on
 
 `&&` is worked out before `||`, so use parentheses when you mix them.
 
-**Where `branch` and `tag` come from.** ciforge sets them; they aren't environment variables, and only work in `if`.
+**How `branch`, `tag` and `os` get their values.** ciforge works them out at the start of each run. They aren't
+environment variables, and only work in `if`. For `branch` and `tag`, the first row that applies is used:
 
-| Where it runs | Source |
-|---|---|
-| GitHub Actions | `GITHUB_REF_NAME` |
-| GitLab CI | `CI_COMMIT_BRANCH` and `CI_COMMIT_TAG` |
-| Anywhere else | Git, in the project folder |
+| Where it runs | `branch` | `tag` |
+|---|---|---|
+| GitHub Actions (`GITHUB_REF_TYPE` is set) | `GITHUB_REF_NAME` if the type is `branch`, else empty | `GITHUB_REF_NAME` if the type is `tag`, else empty |
+| GitLab CI (`GITLAB_CI` is set) | `CI_COMMIT_BRANCH` | `CI_COMMIT_TAG` |
+| Anywhere else | `git symbolic-ref --short HEAD` | `git describe --tags --exact-match` |
+
+For example, after `git checkout dev` on your own machine, `branch` is `dev`. `tag` has a value only when the current commit
+has a tag. Outside a Git repository, both are empty.
+
+`os` is `linux` if the machine running ciforge has `/proc/version`, else `mac`. It stays `mac` on a Mac even when
+`[worker] image` runs the steps in a Linux container.
+
+`ciforge plan` shows which steps would be skipped with the current values.
 
 Some CI systems check out a commit instead of a branch, which leaves `branch` empty. Use their own variable there. On
 Jenkins, for example:
