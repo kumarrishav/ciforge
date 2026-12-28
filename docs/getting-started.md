@@ -286,7 +286,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
-      - run: curl -fsSL https://raw.githubusercontent.com/kumarrishav/ciforge/main/install.sh | CIFORGE_VERSION=0.1.0 sh
+      - run: curl -fsSL https://raw.githubusercontent.com/kumarrishav/ciforge/main/install.sh | CIFORGE_VERSION=0.1.1 sh
       - run: ciforge --tag "$GITHUB_SHA"
 ```
 

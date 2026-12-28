@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs ciforge from its GitHub releases.
-#   CIFORGE_VERSION=0.1.0   a certain version instead of the latest
+#   CIFORGE_VERSION=0.1.1   a certain version instead of the latest
 #   CIFORGE_DIR=DIR         where to put it (default: /usr/local/bin if you may write there, else ~/.local/bin)
 set -eu
 die() { echo "ciforge install: $*" >&2; exit 1; }
