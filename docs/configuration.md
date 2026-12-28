@@ -133,38 +133,43 @@ to stay enabled and without its own `outputs`.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `image` | `node:22-slim` or `maven:3.9-eclipse-temurin-VERSION` | Where steps run. Must be based on Debian or Ubuntu. `"host"` uses this machine's tools: see below |
-| `tools` | none | With `"host"`: other commands your steps use, such as `["protoc"]` |
+| `image` | Linux: `"host"`. Mac: `node:22-slim` or `maven:3.9-eclipse-temurin-VERSION` | Where steps find their tools: this machine, or an image based on Debian or Ubuntu |
+| `tools` | none | With `"host"`: commands whose upgrade should rerun your steps, such as `["protoc"]`. Never needed for access |
 | `jobs` | one per CPU, at most one per GiB of Docker's memory | Steps to run at once |
 
 ### Using the machine's own tools
 
-On a CI machine that already has everything installed:
-
-```toml
-[worker]
-image = "host"
-tools = ["protoc", "python3"]
-```
-
-Steps then use the machine's Node.js or Java, its `PATH` and `JAVA_HOME`, and anything else installed there. They keep
+This is the default on Linux, and needs no setting. Steps use the machine's Node.js or Java, its `PATH` and `JAVA_HOME`, and anything else installed there. They keep
 their private copy of the project folder and see the rest of the machine read-only, so parallel steps still can't disturb
 each other.
 
-- **Linux only**, and Docker must run on the same machine. It doesn't work from inside a CI job's own container.
+- **Linux only.** A Mac uses a container, because steps make files for a Linux image. Docker must run on the same machine,
+  so this doesn't work from inside a CI job's own container.
 - **Versions are yours to match.** The machine's Java must be at least the version in `pom.xml`, and Node.js should be the
   same major version as `[image] base`.
-- **Name your tools.** ciforge reruns steps when Node.js, npm, pnpm, Java, Maven or a command in `tools` is upgraded. It
-  can't notice changes to anything you don't list.
+- **Every installed command works without listing it.** ciforge reruns steps when Node.js, npm, pnpm, Java or Maven is
+  upgraded. If another tool's version changes what you build, add it: `tools = ["protoc"]`.
 - **Steps can read the machine's files**, including the home folder of the user who runs ciforge, with its keys and
-  tokens. Use it only where you trust every package in the build.
+  tokens. To prevent that, use a container.
 - `/tmp`, `/run`, `/app` and `/cache` are ciforge's own inside a step, so tools there and the Docker socket aren't available.
 - Production dependencies (`prod-deps`) still install in the standard container, so native packages match the image.
+
+### Using a container instead
+
+Name an image, on any system:
+
+```toml
+[worker]
+image = "node:22-slim"
+```
+
+Steps then see only the project and what's in the image. Choose this to get the same tool versions on every machine, or
+to keep the machine's files away from the packages you build with.
 
 ## Command line
 
 ```
-ciforge [run|plan|stop|clean|help] [options] [step...]
+ciforge [run|plan|stop|prune|clean|help] [options] [step...]
 ```
 
 | Option | Meaning |
@@ -178,5 +183,20 @@ ciforge [run|plan|stop|clean|help] [options] [step...]
 
 `stop` removes the project's worker container and keeps its caches. `clean` also deletes its volume, and the cache of all
 projects.
+
+### Cache size
+
+Once a day, after a run, ciforge removes what it no longer needs. `ciforge prune` does it right away.
+
+| Removed | When |
+|---|---|
+| Step results | Unused for 14 days, or the least recently used ones past 10 GiB |
+| Workers and their volumes | Project not built for 14 days |
+| Installed `node_modules` in a worker | Unused for 14 days |
+| npm, pnpm and Maven downloads | Not read for 30 days |
+
+Change the limits with `CIFORGE_CACHE_DAYS` and `CIFORGE_CACHE_GB`. Anything used in the last six hours stays, so a very
+busy machine can go over the size limit for a while. The limit covers step results in `~/.cache/ciforge`, not Docker's
+volumes. ciforge never removes Docker images: on a CI machine, run `docker image prune` now and then for the old ones.
 
 The cache is in `~/.cache/ciforge`; set `CIFORGE_CACHE` to move it. `NO_COLOR` and `FORCE_COLOR` control color.

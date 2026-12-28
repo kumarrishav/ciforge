@@ -6,14 +6,16 @@ Each step runs as an unprivileged user without capabilities, in its own mount an
 cache. That keeps ordinary steps apart. It is not a boundary against hostile code:
 
 - The worker container has `SYS_ADMIN`, and runs without seccomp and AppArmor profiles, because it mounts file systems.
+- **On Linux, steps can by default read whatever the user running ciforge can read**, including SSH keys and cloud
+  credentials. They can't change it. Set `[worker] image` to an image to hide it.
 - Steps can reach the network, including the network of other steps in the same worker.
 - Maven steps, and Node.js installs, can write to download caches that later runs of the same project use.
 - `[image] run` and `builder = "buildkit"` run on your machine with your permissions.
 - ciforge is written in a pre-alpha language and hasn't been reviewed independently.
 
 Variables in `pass_env` reach the step without appearing in process lists. A step can still print them, and `-v` shows
-its output. With `[worker] image = "host"`, steps can also read whatever the user running ciforge can read, including SSH
-keys and cloud credentials. Values written to `$CIFORGE_ENV` are stored in `~/.cache/ciforge`, and logs are kept in `~/.cache/ciforge/logs`, readable only by your user.
+its output. Values written to `$CIFORGE_ENV` are stored in `~/.cache/ciforge`. Logs are kept in `~/.cache/ciforge/logs`,
+readable only by your user.
 
 ## Reporting a problem
 

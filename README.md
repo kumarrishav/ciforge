@@ -3,7 +3,7 @@
 [![CI](https://github.com/kumarrishav/ciforge/actions/workflows/ci.yml/badge.svg)](https://github.com/kumarrishav/ciforge/actions/workflows/ci.yml)
 
 A fast CI engine for Node.js and Maven projects. Run one command in your project: it installs, lints, tests and builds
-in Linux containers, skips everything that hasn't changed, and ends with a Docker image.
+in isolated Linux steps, skips everything that hasn't changed, and ends with a Docker image.
 
 Partway through a run, and at the end:
 
@@ -27,7 +27,8 @@ $ ciforge
 - **Cached by content.** A step whose inputs didn't change doesn't run. README edits trigger nothing.
 - **No `docker build`.** ciforge writes image layers itself and hands Docker only the new ones.
 - **Clear output.** Live timers in a terminal, plain lines in CI, and errors at the end where you can find them.
-- **Your tools or ours.** Steps run in a standard image, your own image, or with a Linux CI machine's own tools.
+- **Your tools or ours.** On Linux, steps use the tools installed on the machine. On a Mac, or if you ask, they use a
+  container image.
 - **Everything can be replaced.** Any command, the images, or the whole Docker step.
 
 > [!WARNING]

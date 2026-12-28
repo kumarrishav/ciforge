@@ -21,10 +21,13 @@ if [ -d /h ]; then
 fi
 R=/w/run/$run
 trap 'rm -rf "$R"' EXIT
-mkdir -p "$R/up" "$R/work" "$R/tmp" /w/src /w/out /w/deps /w/cache /w/gz
+mkdir -p "$R/up" "$R/work" "$R/tmp" /w/src /w/out /w/deps /w/cache /w/gz /w/used
 # steps never see /w; 711 lets the unprivileged jar unpacker reach its own folder
-chmod 711 /w/run; chmod 700 /w/src /w/out /w/deps /w/gz
+chmod 711 /w/run; chmod 700 /w/src /w/out /w/deps /w/gz /w/used
 
+# before anything is used, so a prune in between leaves it alone (see prune.blood)
+used() { touch "/w/used/$1"; }
+if [ "$collect" = deps ]; then used "deps-$key"; fi
 if [ "$collect" = deps ] && [ -d "/w/deps/$key" ]; then echo "already installed"; exit 0; fi
 
 # unpack ARCHIVE DEST: publish by rename, so parallel steps never see half a tree
@@ -35,12 +38,13 @@ unpack() {
   chown -R "$uid:$uid" "$t"; chmod 755 "$t"
   mv -T "$t" "$2" 2>/dev/null || rm -rf "$t"
 }
-unpack "/host/src/$tree.tar" "/w/src/$tree"
+used "src-$tree"; unpack "/host/src/$tree.tar" "/w/src/$tree"
 lower=/w/src/$tree
 while [ "$nout" -gt 0 ]; do
-  unpack "/host/blobs/$1" "/w/out/$1"; lower=/w/out/$1:$lower; shift; nout=$((nout-1))
+  used "out-$1"; unpack "/host/blobs/$1" "/w/out/$1"; lower=/w/out/$1:$lower; shift; nout=$((nout-1))
 done
 if [ -n "$deps" ]; then
+  used "deps-$deps"
   [ -d "/w/deps/$deps" ] || die "dependencies are missing from the worker; run \`ciforge stop\` and try again"
   lower=$lower:/w/deps/$deps
 fi
@@ -118,6 +122,7 @@ pack() {
     gz=$(sha256sum < "$B.gz"); gz=${gz%% *}; size=$(stat -c %s "$B.gz")
     chown "$owner" "$B.gz"; mv "$B.gz" "/host/blobs/$gz"
     echo "$gz $size" > "$R/gz"; mv "$R/gz" "/w/gz/$raw"
+  else touch "/host/blobs/$gz"
   fi
   echo "$raw $gz $size $3" >> "$B.meta"; chown "$owner" "$B.meta"
 }
@@ -235,7 +240,7 @@ pub fn name_for(root: str, image_id: str) -> str {
 
 /// Docker may run elsewhere, such as outside the container this CI job is in. Then `/h` is some
 /// other machine. The container is replaced on the next run, because `info` isn't written.
-priv fn check_machine(name: str, cache: str, compare: bool) needs { std.sys.Process, std.sys.Fs } fails { ciforge.Error } {
+priv fn check_machine(name: str, image: str, cache: str, compare: bool) needs { std.sys.Process, std.sys.Fs } fails { ciforge.Error } {
     ciforge.write_atomic("$cache/worker/here", "w", std.bytes.of_str(name))?
     let script: str = r#"
 if [ "$3" = true ] && [ "$(cat "/h$1/worker/here" 2>/dev/null)" != "$2" ]; then echo "Docker runs on another machine, or outside this container"; exit 1; fi
@@ -243,7 +248,7 @@ for t in env setpriv timeout; do [ -x "/h/usr/bin/$t" ] || { echo "/usr/bin/$t i
 "#
     let r = ciforge.run(["docker", "exec", "$name", "bash", "-c", "$script", "check", "$cache", "$name", if compare { "true" } else { "false" }], "")?
     if !ciforge.succeeded(r) {
-        fail ciforge.Error { what: "can't use this machine's tools: ${r.stdout.trim()}. Set `worker.image` to an image instead" }
+        fail ciforge.Error { what: "can't use this machine's tools: ${r.stdout.trim()}. Run steps in a container instead, with `[worker] image = \"$image\"`" }
     }
 }
 
@@ -260,6 +265,8 @@ pub fn ensure(name: str, image: str, root: str, cache: str, jobs: u64, machine: 
     let current = state.stdout.trim().ends_with(" $OPTIONS")
     if !ciforge.succeeded(state) || !current || known.is_none() {
         let _ = ciforge.run(["docker", "rm", "-f", "$name"], "")?
+        // labelled, so `clean` finds it even when the container is gone
+        let _ = ciforge.run(["docker", "volume", "create", "--label", "ciforge.root=$root", "$name"], "")?
         let start: Vec<str> = [
             "docker", "run", "-d", "--init", "--name", "$name", "--label", "ciforge.root=$root", "--label", "ciforge.options=$OPTIONS",
             // Docker Desktop has this name already; Docker on Linux needs it added
@@ -277,7 +284,7 @@ pub fn ensure(name: str, image: str, root: str, cache: str, jobs: u64, machine: 
             fail ciforge.Error { what: "worker image `$image` can't run steps (${probe.stdout.trim()}${probe.stderr.trim()}). Use a Debian or Ubuntu based image" }
         }
         ciforge.mkdirs("$cache/worker")?
-        if !machine.is_empty() { check_machine(name, cache, machine == "/")? }
+        if !machine.is_empty() { check_machine(name, image, cache, machine == "/")? }
         ciforge.write_atomic(info, "w", std.bytes.of_str(probe.stdout.trim()))?
         return Worker { name: name.clone(), jobs: pick_jobs(probe.stdout, jobs) }
     }
@@ -285,6 +292,7 @@ pub fn ensure(name: str, image: str, root: str, cache: str, jobs: u64, machine: 
         let r = ciforge.run(["docker", "start", "$name"], "")?
         if !ciforge.succeeded(r) { fail ciforge.Error { what: "cannot restart the worker container:\n${r.stderr.trim()}" } }
     }
+    ciforge.prune.touch(info)
     Worker { name: name.clone(), jobs: pick_jobs(known ?? "", jobs) }
 }
 

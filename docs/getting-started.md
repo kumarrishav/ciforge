@@ -36,7 +36,8 @@ include = ["public/**"]
 
 ## Maven
 
-Your project needs a `pom.xml`. You don't need Java or Maven installed.
+Your project needs a `pom.xml`. On Linux, ciforge uses the machine's Java and Maven. On a Mac, you don't need them
+installed.
 
 | Step | Command | Waits for |
 |---|---|---|
@@ -60,18 +61,14 @@ All of these go in `ciforge.toml`. Run `ciforge plan` afterwards to see the exac
 
 ### Use curl, git or another tool in a step
 
-A step can run any command that exists where it runs. The standard Node.js image is small: it has no `curl`, `git`,
-`python3` or `make`. The Maven image has `curl` and `git`. To get more, pick one:
+**On Linux**, steps can run anything installed on the machine. There's nothing to set up.
+
+**On a Mac**, steps run in a container. The standard Node.js image is small: it has no `curl`, `git`, `python3` or `make`.
+The Maven image has `curl` and `git`. To get more, use another image. This setting also applies on Linux:
 
 ```toml
 [worker]
 image = "node:22"                # the full Node.js image: has curl, git, python3, make and g++
-```
-
-```toml
-[worker]
-image = "host"                   # a Linux CI machine's own tools
-tools = ["curl"]
 ```
 
 ```toml
@@ -207,7 +204,7 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}   # also list it in pass_env
 ```
 
-To use the tools already installed on that machine, set `[worker] image = "host"`. See
+Steps use the tools installed on that machine. See
 [Using the machine's own tools](configuration.md#using-the-machines-own-tools).
 
 ## Reading the output

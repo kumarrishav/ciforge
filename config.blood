@@ -165,7 +165,10 @@ priv fn image(v: toml.Value) -> ImageCfg fails { ciforge.Error } {
 }
 
 /// Fills in the images that depend on what kind of project this is.
-pub fn Config.settle(mut c: Config, pm: str, java: u64) {
+/// `fallback` is the worker to use when the project names none: `"host"`, an image, or empty
+/// for the standard image.
+pub fn Config.settle(mut c: Config, pm: str, java: u64, fallback: str) {
+    if c.worker_image.is_empty() { c.worker_image = fallback.clone() }
     // the standard image still sets steps up and installs what goes into the final image
     if c.worker_image == "host" { c.host = true; c.worker_image = "" }
     if pm == "maven" {
@@ -242,7 +245,7 @@ pub fn parse(src: str) -> Config fails { ciforge.Error } {
             fail bad("unknown table `$k`")
         }
     }
-    if !c.tools.is_empty() && c.worker_image != "host" { fail bad("`worker.tools` only works with `worker.image = \"host\"`") }
+    if !c.tools.is_empty() && c.worker_image != "host" && !c.worker_image.is_empty() { fail bad("`worker.tools` is for this machine's tools, but `worker.image` names an image") }
     c
 }
 
@@ -261,9 +264,15 @@ test "unknown settings are refused" {
 
 test "host worker" {
     let c = parse("[worker]\nimage = \"host\"\ntools = [\"protoc\"]\n")?
-    c.settle("maven", 17)
+    c.settle("maven", 17, "")
     assert c.host
+    let usual = parse("")?
+    usual.settle("npm", 0, "host")
+    assert usual.host
+    let named = parse("[worker]\nimage = \"node:20\"\n")?
+    named.settle("npm", 0, "host")
+    assert !named.host && named.worker_image == "node:20"
     assert c.worker_image == "maven:3.9-eclipse-temurin-17"
-    let msg = try { let _ = parse("[worker]\ntools = [\"protoc\"]\n")?; "" } catch { ciforge.Error { what } => what }
+    let msg = try { let _ = parse("[worker]\nimage = \"x\"\ntools = [\"protoc\"]\n")?; "" } catch { ciforge.Error { what } => what }
     assert msg.contains("worker.tools")
 }

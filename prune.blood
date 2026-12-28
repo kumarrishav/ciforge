@@ -1,0 +1,225 @@
+/// Keeps ciforge's caches from filling the disk. Everything removed here is rebuilt or
+/// downloaded again when it's needed.
+namespace ciforge.prune
+
+priv const HOUR: u64 = 3600000
+priv const DAY: u64 = 86400000
+
+pub struct Limits {
+    /// Results unused for this many days go.
+    pub days: u64 = 14
+    /// Past this many GiB of step results, the least recently used go.
+    pub gib: u64 = 10
+}
+
+pub struct Freed { pub bytes: u64 = 0, pub workers: Vec<str> = [] }
+
+priv struct Item { path: str, used: u64, blobs: Vec<ciforge.image.Layer> }
+
+pub fn Limits.read() -> Limits needs { std.sys.Env } fails { ciforge.Error } {
+    let l = Limits {}
+    if std.sys.Env.var("CIFORGE_CACHE_DAYS") is .Some(v) {
+        l.days = std.num.parse_u64(v) ?? fail ciforge.Error { what: "CIFORGE_CACHE_DAYS must be a whole number" }
+    }
+    if std.sys.Env.var("CIFORGE_CACHE_GB") is .Some(v) {
+        l.gib = std.num.parse_u64(v) ?? fail ciforge.Error { what: "CIFORGE_CACHE_GB must be a whole number" }
+    }
+    l
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { ns.to_u64() / 1000000 } else { 0 }
+}
+
+/// When a file was last marked as used, or 0 if it's gone.
+priv fn used_ms(path: str) -> u64 needs { std.sys.Fs } {
+    let s = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0 }
+    if s.modified.ns > 0 { s.modified.ns.to_u64() / 1000000 } else { 0 }
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    let s = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0 }
+    s.len
+}
+
+/// Marks a cache file as used now.
+pub fn touch(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.set_times(path, std.sys.FileTime.Now, std.sys.FileTime.Now)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let found = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in found { out.push(e.name.clone()) }
+    out
+}
+
+priv fn drop_file(path: str) -> u64 needs { std.sys.Fs } {
+    let n = size_of(path)
+    try { std.sys.Fs.remove(path)?; n } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Which items stay; `items` come newest first. A shared blob counts once. The last six hours
+/// always stay, since a run that is still going may be about to read them.
+priv fn keep(items: Vec<Item>, now: u64, l: Limits) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let seen: Vec<str> = []
+    let total: u64 = 0
+    let limit = l.gib * 1073741824
+    let full = false
+    for it in items {
+        let age = now - std.num.min(now, it.used)
+        let size: u64 = 0
+        for b in it.blobs { if !seen.contains(b.gz) { size += b.size } }
+        if total + size > limit { full = true }
+        let stays = age < 6 * HOUR || (!full && age < l.days * DAY)
+        if stays {
+            total += size
+            for b in it.blobs { if !seen.contains(b.gz) { seen.push(b.gz.clone()) } }
+        }
+        out.push(stays)
+    }
+    out
+}
+
+priv fn results(cache: str, now: u64, l: Limits) -> u64 needs { std.sys.Fs } {
+    let items: Vec<Item> = []
+    for name in names_in("$cache/steps") {
+        let path = "$cache/steps/$name"
+        let blobs: Vec<ciforge.image.Layer> = []
+        if ciforge.read_opt(path) is .Some(text) {
+            let e = try { Option.Some(std.json.decode<ciforge.engine.Entry>(text)?) } catch { std.json.Bad { .. } => Option<ciforge.engine.Entry>.None }
+            if e is .Some(x) { for b in x.layers { blobs.push(b.clone()) } }
+        }
+        items.push(Item { path: path.clone(), used: used_ms(path), blobs })
+    }
+    items.sort_by { a, b => b.used.cmp(a.used) }
+    let stays = keep(items, now, l)
+    let freed: u64 = 0
+    let needed: Vec<str> = []
+    for i in 0..items.len() {
+        if stays[i] { for b in items[i].blobs { needed.push(b.gz.clone()) } }
+        else { freed += drop_file(items[i].path) }
+    }
+    needed.sort()
+    for name in names_in("$cache/blobs") {
+        let path = "$cache/blobs/$name"
+        // young ones may belong to a step that is just finishing
+        let wanted = try { let _ = needed.binary_search(name)?; true } catch { std.NotFound { .. } => false }
+        if wanted || now - std.num.min(now, used_ms(path)) < 6 * HOUR { continue }
+        freed += drop_file(path)
+    }
+    freed
+}
+
+/// Copies that are cheap to make again, and leftovers of runs that were killed.
+priv fn scratch(cache: str, now: u64, l: Limits) -> u64 needs { std.sys.Fs } {
+    let freed: u64 = 0
+    for d in ["src", "tmp", "bases"] {
+        let most = if d == "bases" { std.num.max(1u64, l.days) * DAY } else { DAY }
+        for name in names_in("$cache/$d") {
+            let path = "$cache/$d/$name"
+            if now - std.num.min(now, used_ms(path)) < most { continue }
+            if d == "src" { freed += drop_file(path); continue }
+            let _ = try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+    freed
+}
+
+/// Runs as root in a worker. `/w/used` holds one empty file per folder, touched on each use.
+/// A folder without one is from an older version; it gets one now and a full term.
+priv const WORKER_SCRIPT: str = r#"
+set -eu
+days=$1; short=$days; [ "$short" -le 2 ] || short=2
+mkdir -p /w/used
+for k in src out deps; do
+  age=$short; [ "$k" != deps ] || age=$days
+  for p in "/w/$k"/*; do
+    [ -d "$p" ] || continue
+    m=/w/used/$k-${p##*/}
+    if [ ! -e "$m" ]; then touch "$m"
+    elif [ -n "$(find "$m" -mmin +$((age * 1440 + 360)))" ]; then rm -rf -- "$p" "$m"; fi
+  done
+done
+for f in /w/gz/*; do
+  [ -f "$f" ] || continue
+  read -r gz _ < "$f" || true
+  [ -n "$gz" ] && [ -f "/host/blobs/$gz" ] || rm -f -- "$f"
+done
+[ ! -d /w/run ] || find /w/run -mindepth 1 -maxdepth 1 -mmin +10080 -exec rm -rf -- {} +
+# package downloads nobody has read for a month; pointless if the disk doesn't record reads
+if [ -d /w/cache ] && ! grep ' /w ' /proc/mounts | grep -qw noatime; then
+  find /w/cache -type f -atime +30 -ctime +30 -delete
+fi
+"#
+
+/// Only names ciforge gives its own workers.
+priv fn is_worker(name: str) -> bool { name.starts_with("ciforge-") && name.len() == 20 }
+
+priv fn workers(cache: str, now: u64, l: Limits) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { ciforge.Error } {
+    let gone: Vec<str> = []
+    for name in names_in("$cache/worker") {
+        if !is_worker(name) { continue }
+        let idle = now - std.num.min(now, used_ms("$cache/worker/$name"))
+        if idle > l.days * DAY + 6 * HOUR {
+            let _ = ciforge.run(["docker", "rm", "-f", "$name"], "")?
+            let _ = ciforge.run(["docker", "volume", "rm", "$name"], "")?
+            forget(cache, name)
+            gone.push(name.clone())
+        } else {
+            // fails harmlessly when the worker isn't running; it's done next time
+            let _ = ciforge.run(["docker", "exec", "$name", "bash", "-c", "$WORKER_SCRIPT", "prune", "${l.days}"], "")?
+        }
+    }
+    gone
+}
+
+/// Drops what the cache folder knows about a worker.
+pub fn forget(cache: str, name: str) needs { std.sys.Fs } {
+    let _ = drop_file("$cache/worker/$name")
+    let _ = try { std.sys.Fs.remove_tree("$cache/logs/$name")? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn now(cache: str, l: Limits) -> Freed needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ciforge.Error } {
+    let t = wall_ms()
+    // first, so runs that end together don't all prune
+    ciforge.mkdirs(cache)?
+    ciforge.write_atomic("$cache/pruned", "p$t", [])?
+    let bytes = results(cache, t, l) + scratch(cache, t, l)
+    Freed { bytes, workers: workers(cache, t, l)? }
+}
+
+/// Prunes if a day has passed since the last time. Never fails the run it follows.
+pub fn daily(cache: str, l: Limits) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let last = used_ms("$cache/pruned")
+    let t = wall_ms()
+    if last > 0 && t - std.num.min(t, last) < DAY { return }
+    let _ = try { let _ = now(cache, l)?; true } catch { ciforge.Error { .. } => false }
+}
+
+test "what stays" {
+    let blob = fn_layer("a", 600)
+    let day = DAY
+    let t = 100 * day
+    let items: Vec<Item> = [
+        Item { path: "new", used: t, blobs: [blob.clone()] },
+        Item { path: "same blob", used: t - 2 * day, blobs: [blob.clone()] },
+        Item { path: "too much", used: t - 3 * day, blobs: [fn_layer("b", 600)] },
+        Item { path: "older", used: t - 4 * day, blobs: [] },
+        Item { path: "old", used: t - 20 * day, blobs: [] },
+    ]
+    let big = keep(items, t, Limits {})
+    assert big[0] && big[1] && big[2] && big[3] && !big[4]
+    let small = keep(items, t, Limits { gib: 1 })
+    assert small[0] && small[1] && !small[2] && !small[3]
+    // in use right now: stays whatever the limits say
+    assert keep(items, t, Limits { days: 0, gib: 0 })[0]
+    assert is_worker("ciforge-0123456789ab")
+    assert !is_worker("ciforge-") && !is_worker("here")
+}
+
+priv fn fn_layer(gz: str, mib: u64) -> ciforge.image.Layer {
+    ciforge.image.Layer { raw: "", gz: gz.clone(), size: mib * 1048576, deps: false }
+}

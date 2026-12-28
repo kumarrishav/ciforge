@@ -33,12 +33,15 @@ per GiB of Docker's memory. After a failure, running steps finish and nothing ne
 
 ## Sandbox
 
-The worker container stays up between runs, so a step costs a process, not a container start. For each step, ciforge:
+The worker is a container even when steps use the machine's own tools. In that case it builds each step a root folder from
+the machine's own folders, mounted read-only.
+
+It stays up between runs, so a step costs a process, not a container start. For each step, ciforge:
 
 1. mounts an overlay at `/app`: source files, files kept by needed steps, then `node_modules`
 2. gives it a private `/tmp` and its own process and mount namespaces
 3. hides the cache and other steps' files
-4. drops to user 1000 with no capabilities, and runs the command
+4. drops to an ordinary user with no capabilities (yours with the machine's tools, otherwise 1000), and runs the command
 
 Everything a step writes lands in the overlay's upper layer. That is how parallel steps stay apart, and how ciforge knows
 what a step produced. See [SECURITY.md](../SECURITY.md) for what this does not protect against.

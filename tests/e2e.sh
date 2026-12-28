@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # End-to-end checks against real Docker. Usage: tests/e2e.sh [group...]
-# Groups: steps image pnpm push maven host. Each uses its own folder, cache and worker.
+# Groups: steps image pnpm push maven host prune. Each uses its own folder, cache and worker.
 set -uo pipefail; esc=$'\033'
 here=$(cd "$(dirname "$0")/.." && pwd); bin=$here/ciforge
-groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven host)
+groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven host prune)
 if [ ${#groups[@]} -gt 1 ]; then
   pids=(); for g in "${groups[@]}"; do "$0" "$g" & pids+=($!); done
   rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc
 fi
 g=${groups[0]}; T=$(mktemp -d "${TMPDIR:-/tmp}/ciforge-e2e.XXXXXX"); P=$T/p; mkdir -p "$P"
 unset FORCE_COLOR NO_COLOR GITHUB_ACTIONS; export CIFORGE_CACHE=$T/cache; fails=0; img=cf-e2e-$g
+# the same checks on every system; the host group covers the Linux default
+[ "$g" = host ] || case $g in maven) export CIFORGE_WORKER_IMAGE=maven:3.9-eclipse-temurin-21;; *) export CIFORGE_WORKER_IMAGE=node:22-slim;; esac
 cleanup() {
   "$bin" clean -C "$P" >/dev/null 2>&1
   [ "$g" = push ] && docker rm -f cf-e2e-registry >/dev/null 2>&1
@@ -128,6 +130,28 @@ push)
   docker rmi -f "localhost:38555/$img:v1" >/dev/null 2>&1
   out+=$(docker run --rm "localhost:38555/$img:v1" 2>&1); ok "the pushed image pulls and runs" 'has "hello nobody 1000"'
   ;;
+prune)
+  app '{"build":"mkdir -p dist && cp a.js dist/","start":"node dist/a.js"}'
+  printf '[image]\nenabled = false\n' > "$P/ciforge.toml"
+  count() { ls "$CIFORGE_CACHE/$1" | wc -l | tr -d ' '; }
+  age() { find "$@" -exec touch -t 202001010000 {} +; }
+  run; echo '// v2' >> "$P/a.js"; run; before=$(count blobs)
+  age "$CIFORGE_CACHE/steps" "$CIFORGE_CACHE/blobs" "$CIFORGE_CACHE/src" -type f
+  run; run prune
+  ok "old results go, the one in use stays" '[ $code = 0 ] && [ $before = 2 ] && [ $(count blobs) = 1 ] && [ $(count steps) = 1 ] && [ $(count src) = 0 ]'
+  run; ok "a pruned cache still has the last result" '[ $code = 0 ] && has " 0 ran"'
+  w=$(docker ps -q --filter "label=ciforge.root=$(cd "$P" && pwd -P)")
+  docker exec "$w" sh -c 'touch -d 2020-01-01 /w/used/*'; run prune
+  ok "old copies inside the worker go" '[ -z "$(docker exec "$w" find /w/src /w/used -mindepth 1)" ]'
+  run --no-cache; ok "steps rebuild what was pruned" '[ $code = 0 ] && has " 1 ran"'
+  age "$CIFORGE_CACHE/steps" "$CIFORGE_CACHE/blobs" "$CIFORGE_CACHE/pruned" -type f
+  echo '// v3' >> "$P/a.js"; run; ok "pruning happens by itself once a day" '[ $code = 0 ] && [ $(count blobs) = 1 ]'
+  name=$(ls "$CIFORGE_CACHE/worker" | grep '^ciforge-'); age "$CIFORGE_CACHE/worker" -type f; run prune
+  ok "workers nobody uses go, with their volume" 'has "removed worker $name" && ! docker volume inspect "$name" >/dev/null 2>&1 && ! docker inspect "$name" >/dev/null 2>&1'
+  run --no-cache; run stop; run clean
+  ok "clean after stop removes the volume" 'has "removed worker" && ! docker volume inspect "$name" >/dev/null 2>&1'
+  CIFORGE_CACHE_DAYS=soon run; ok "a bad limit is an error" '[ $code = 2 ] && has CIFORGE_CACHE_DAYS'
+  ;;
 host)
   if [ "$(uname)" != Linux ]; then
     # no Linux machine here, so a volume plays one; the tools also have to exist on this Mac
@@ -136,6 +160,10 @@ host)
     export PATH=$PATH:/usr/local/bin:/usr/bin:/bin
   fi
   app '{"lint":"git --version","test":"test -f a.js","build":"mkdir -p dist && cp a.js dist/","start":"node dist/a.js"}'
+  run plan
+  if [ "$(uname)" = Linux ]; then ok "the default is this machine's tools" 'has "own tools"'
+  else ok "the default on a Mac is a container" 'has "in node:22-slim"'; fi
+  printf '[worker]\nimage = "node:22-slim"\n' > "$P/ciforge.toml"; run plan; ok "a named image wins" 'has "in node:22-slim"'
   printf '[worker]\nimage = "host"\ntools = ["git"]\n' > "$P/ciforge.toml"
   run -v; ok "steps use a tool from the machine" '[ $code = 0 ] && has "git version"'
   out=$(docker run --rm "$img"); ok "the image works" 'has "hello nobody"'

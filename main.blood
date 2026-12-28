@@ -7,6 +7,7 @@ usage: ciforge [command] [options] [step...]
   run      run every step, or only the named ones and what they need (default)
   plan     print the exact commands, without running anything
   stop     stop this project's worker container (caches stay)
+  prune    delete old results now (this also happens once a day)
   clean    delete this project's worker, and all of ciforge's caches
 
 options:
@@ -55,7 +56,7 @@ priv fn parse_args(args: Vec<str>) -> Opts fails { Error } {
         else if a == "-h" || a == "--help" { o.cmd = "help" }
         else if a == "--version" { o.cmd = "version" }
         else if a.starts_with("-") { fail Error { what: "unknown option $a" } }
-        else if first && (a == "run" || a == "plan" || a == "stop" || a == "clean" || a == "help") { o.cmd = a; first = false }
+        else if first && (a == "run" || a == "plan" || a == "stop" || a == "prune" || a == "clean" || a == "help") { o.cmd = a; first = false }
         else { o.steps.push(a); first = false }
     }
     o
@@ -118,7 +119,7 @@ priv fn machine_facts(c: ciforge.config.Config, pm: str) -> str needs { std.sys.
     let r = run(cmd, "")?
     if !succeeded(r) {
         let lines = r.stdout.trim().split("\n")
-        fail Error { what: "`${lines[lines.len() - 1]}` isn't installed on this machine, or isn't in PATH" }
+        fail Error { what: "`${lines[lines.len() - 1]}` isn't installed on this machine, or isn't in PATH. Install it, or run steps in a container with `[worker] image = \"${c.worker_image}\"`" }
     }
     r.stdout.clone()
 }
@@ -153,10 +154,19 @@ priv fn workers_of(root: str) -> Vec<str> needs { std.sys.Process } fails { Erro
     out
 }
 
-priv fn stop(root: str, volumes: bool) needs { std.sys.Process, std.sys.Stdio } fails { Error } {
-    for w in workers_of(root)? {
+priv fn stop(root: str, cache: str, volumes: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let names = workers_of(root)?
+    if volumes {
+        // after `stop` only the volume is left
+        let o = run(["docker", "volume", "ls", "--filter", "label=ciforge.root=$root", "--format", "{{.Name}}"], "")?
+        for l in o.stdout.trim().split("\n") { if l.starts_with("ciforge-") && !names.contains(l) { names.push(l.clone()) } }
+    }
+    for w in names {
         let _ = run(["docker", "rm", "-f", "$w"], "")?
-        if volumes { let _ = run(["docker", "volume", "rm", "$w"], "")? }
+        if volumes {
+            let _ = run(["docker", "volume", "rm", "$w"], "")?
+            ciforge.prune.forget(cache, w)
+        }
         std.sys.Stdio.write_out("removed worker $w\n") ?? ()
     }
 }
@@ -186,18 +196,28 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { std.sys.Fs, std.s
     let t0 = now_ms()
     let root = ciforge.project.resolve(o.dir)?
     let cache = cache_root()?
-    if o.cmd == "stop" { stop(root, false)?; return 0 }
+    if o.cmd == "stop" { stop(root, cache, false)?; return 0 }
     if o.cmd == "clean" {
-        stop(root, true)?
+        stop(root, cache, true)?
+        // `worker` stays: it lists other projects' workers, for `prune`
         // only folders ciforge made: CIFORGE_CACHE might point somewhere shared
-        for d in ["src", "blobs", "steps", "tmp", "bases", "worker", "logs"] {
+        for d in ["src", "blobs", "steps", "tmp", "bases", "logs"] {
             let _ = try { std.sys.Fs.remove_tree("$cache/$d")? } catch { std.sys.IoError { .. } => () }
         }
         return 0
     }
+    let limits = ciforge.prune.Limits.read()?
+    if o.cmd == "prune" {
+        let f = ciforge.prune.now(cache, limits)?
+        for w in f.workers { std.sys.Stdio.write_out("removed worker $w\n") ?? () }
+        std.sys.Stdio.write_out("freed ${f.bytes / 1048576} MiB in $cache\n") ?? ()
+        return 0
+    }
     let c = ciforge.config.parse(read_opt("$root/ciforge.toml") ?? "")?
     let p = ciforge.project.open(root, c)?
-    c.settle(p.pm, p.java)
+    // steps make files for a Linux image, so only a Linux machine's own tools will do
+    let fallback = std.sys.Env.var("CIFORGE_WORKER_IMAGE") ?? if exists("/proc/version") { "host" } else { "" }
+    c.settle(p.pm, p.java, fallback)
     // an [install] table means nothing to Maven
     if p.pm == "maven" { c.install.pass_env = [] }
     for w in ciforge.env.expand(mut c) { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} $w") }
@@ -278,6 +298,7 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { std.sys.Fs, std.s
     let t1 = now_ms()
     let r = ciforge.engine.run(ctx, p, plan, hits, wanted, look, o.verbose)
     let t2 = now_ms()
+    ciforge.prune.daily(cache, limits)
     if !r.ok {
         let out = ""
         for f in r.failures {

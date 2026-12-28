@@ -46,6 +46,7 @@ pub struct Failure { pub name: str, pub cmd: str, pub log: str, pub path: str }
 
 pub fn load_entry(cache: str, key: str) -> Option<Entry> needs { std.sys.Fs } {
     let text = ciforge.read_opt("$cache/steps/$key") ?? return .None
+    ciforge.prune.touch("$cache/steps/$key")
     let e = try { std.json.decode<Entry>(text)? } catch { std.json.Bad { .. } => return .None }
     for l in e.layers { if !ciforge.exists("$cache/blobs/${l.gz}") { return .None } }
     .Some(e)
@@ -59,7 +60,7 @@ priv fn blob_layers(needs: Vec<Entry>) -> Vec<ciforge.image.Layer> {
 
 priv fn ensure_tree(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step, tag: str) needs { std.sys.Fs } fails { ciforge.Error } {
     let path = "${c.cache}/src/${s.tree}.tar"
-    if ciforge.exists(path) { return }
+    if ciforge.exists(path) { ciforge.prune.touch(path); return }
     ciforge.write_atomic(path, tag, ciforge.project.tree_tar(p.files, s.files)?)?
 }
 
