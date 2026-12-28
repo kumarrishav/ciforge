@@ -8,6 +8,8 @@ pub struct Entry {
     pub layers: Vec<ciforge.image.Layer> = []
     /// Image steps: the ids Docker may report for the result.
     pub ids: Vec<str> = []
+    /// `KEY=value`: written to `$CIFORGE_ENV` by this step and the ones before it.
+    pub vars: Vec<str> = []
 }
 
 pub struct Context {
@@ -66,10 +68,12 @@ priv fn run_script(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step,
     ensure_tree(c, p, s, id)?
     let uses: Vec<str> = []
     for l in blob_layers(w.needs) { uses.push(l.gz.clone()) }
+    let vars: Vec<str> = []
+    for e in w.needs { vars = ciforge.env.over(vars, e.vars) }
     let standalone = s.collect == "deps" || s.collect == "prod"
     let job = ciforge.worker.Job {
         run_id: id.clone(), tree: s.tree.clone(), deps_key: if standalone { "" } else { deps_key.clone() }, key: s.key.clone(),
-        collect: s.collect.clone(), outputs: s.outputs.clone(), uses, cmd: s.cmd.clone(), env: s.env.clone(), pass_env: s.pass_env.clone(), timeout: s.timeout,
+        collect: s.collect.clone(), outputs: s.outputs.clone(), uses, cmd: "${ciforge.env.exports(vars, s.env, s.pass_env)}${s.cmd}", env: s.env.clone(), pass_env: s.pass_env.clone(), timeout: s.timeout,
         maven: p.pm == "maven",
     }
     let t = ciforge.now_ms()
@@ -85,7 +89,20 @@ priv fn run_script(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step,
             let _ = try { std.sys.Fs.remove("${c.cache}/tmp/$id.meta")? } catch { std.sys.IoError { .. } => () }
         }
     }
-    Done { at: w.at, ok: ciforge.succeeded(o), ms, log: o.stdout.clone(), entry: Entry { ms, layers } }
+    let ok = ciforge.succeeded(o)
+    let log = o.stdout.clone()
+    if ok {
+        let path = "${c.cache}/tmp/$id.env"
+        if ciforge.read_opt(path) is .Some(text) {
+            let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+            let wrote = try ciforge.env.parse_vars(text)
+            match wrote {
+                .Ok(own) => { vars = ciforge.env.over(vars, own) }
+                .Err(e) => { ok = false; log.push("\nciforge: ${e.what}\n") }
+            }
+        }
+    }
+    Done { at: w.at, ok, ms, log, entry: Entry { ms, layers, vars } }
 }
 
 priv fn read_blob(c: Context, l: ciforge.image.Layer) -> Vec<u8> needs { std.sys.Fs } fails { ciforge.Error } {

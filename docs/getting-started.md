@@ -54,6 +54,103 @@ Add other checks as steps. They run alongside `verify`:
 run = "mvn -B checkstyle:check"
 ```
 
+## Recipes
+
+All of these go in `ciforge.toml`. Run `ciforge plan` afterwards to see the exact commands.
+
+### Use curl, git or another tool in a step
+
+A step can run any command that exists where it runs. The standard Node.js image is small: it has no `curl`, `git`,
+`python3` or `make`. The Maven image has `curl` and `git`. To get more, pick one:
+
+```toml
+[worker]
+image = "node:22"                # the full Node.js image: has curl, git, python3, make and g++
+```
+
+```toml
+[worker]
+image = "host"                   # a Linux CI machine's own tools
+tools = ["curl"]
+```
+
+```toml
+[worker]
+image = "my-ci"                  # your own image, built from the Dockerfile below
+```
+
+```dockerfile
+FROM node:22-slim
+RUN apt-get update && apt-get install -y curl jq
+```
+
+Then use the tool in a step, or in a `package.json` script that a step runs:
+
+```toml
+[step.schema]
+run = "curl -fsSL https://example.com/schema.json -o schema.json"
+outputs = ["schema.json"]
+
+[step.build]
+needs = ["schema"]
+```
+
+ciforge can't tell when something on the internet changes, so `schema` stays cached until your files change. Use
+`ciforge --no-cache` to download it again. Always pass `-f` to `curl`, so that an error page fails the step.
+
+### Hand files to a later step
+
+```toml
+[step.generate]
+run = "npm run codegen"
+outputs = ["src/generated/**"]
+
+[step.build]
+needs = ["generate"]             # src/generated is there when build starts
+```
+
+### Hand a variable to a later step
+
+```toml
+[step.version]
+run = "echo VERSION=$(date +%Y.%m.%d) >> $CIFORGE_ENV"
+
+[step.build]
+run = "echo building $VERSION && npm run build"
+needs = ["version"]
+```
+
+### Set variables for every step
+
+```toml
+[env]
+LOG_LEVEL = "error"
+
+[project]
+pass_env = ["APP_*"]             # from your shell
+```
+
+### Test against a database
+
+```toml
+[step.test]
+pass_env = ["DATABASE_URL"]
+```
+
+```sh
+export DATABASE_URL="postgres://user:pass@host.docker.internal:5432/mydb"
+ciforge test
+```
+
+Inside a step, `localhost` is the container; `host.docker.internal` is your machine.
+
+### Only rerun lint when source files change
+
+```toml
+[step.lint]
+inputs = ["src/**", "eslint.config.js"]
+```
+
 ## Use your own Docker tooling
 
 ```toml
@@ -94,6 +191,24 @@ The image is built for your machine's processor. A Mac with Apple Silicon makes 
 There is no ciforge server. Call `ciforge` from your existing CI, ideally on a self-hosted runner. Hosted runners start
 with an empty cache every time, which removes most of the benefit. ciforge exits with 0 when everything passed, 1 when a
 step failed, and 2 when it couldn't run.
+
+For example, GitHub Actions with a self-hosted Ubuntu runner that has Docker and ciforge installed:
+
+```yaml
+name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v5
+      - run: ciforge --tag "$GITHUB_SHA"
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}   # also list it in pass_env
+```
+
+To use the tools already installed on that machine, set `[worker] image = "host"`. See
+[Using the machine's own tools](configuration.md#using-the-machines-own-tools).
 
 ## Reading the output
 

@@ -95,6 +95,34 @@ priv fn image_name(pkg: str) -> str {
     if out.is_empty() { "app" } else { out }
 }
 
+/// `/`, except in ciforge's own tests on a Mac, where a Docker volume plays the Linux machine.
+priv fn machine_root() -> str needs { std.sys.Env } { std.sys.Env.var("CIFORGE_HOST_ROOT") ?? "/" }
+
+/// Prints path, size and time of each tool, so that an upgrade reruns steps.
+priv const TOOL_FACTS: str = r#"
+for t; do
+  p=$(command -v -- "$t") || { echo "$t"; exit 1; }
+  f=$(readlink -f "$p"); echo "$t $f"; stat -Lc '%s %Y' "$f" 2>/dev/null || stat -Lf '%z %m' "$f"
+done
+echo "java=${JAVA_HOME:-}"; [ -z "${JAVA_HOME:-}" ] || ls -lnL "$JAVA_HOME/bin/java"
+cat /etc/os-release 2>/dev/null || true
+"#
+
+priv fn machine_facts(c: ciforge.config.Config, pm: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    if !exists("/proc/version") && machine_root() == "/" {
+        fail Error { what: "`worker.image = \"host\"` needs Linux, because steps make files for a Linux image. Remove it to use a container here" }
+    }
+    let cmd: Vec<str> = ["sh", "-c", "$TOOL_FACTS", "tools"]
+    if pm == "maven" { cmd.push("java"); cmd.push("mvn") } else { cmd.push("node"); cmd.push("$pm") }
+    for t in c.tools { cmd.push(t.clone()) }
+    let r = run(cmd, "")?
+    if !succeeded(r) {
+        let lines = r.stdout.trim().split("\n")
+        fail Error { what: "`${lines[lines.len() - 1]}` isn't installed on this machine, or isn't in PATH" }
+    }
+    r.stdout.clone()
+}
+
 priv fn private_dir(path: str) needs { std.sys.Fs } fails { Error } {
     if exists(path) { return }
     try { std.sys.Fs.create_dir_mode(path, 448)? } catch {
@@ -134,7 +162,7 @@ priv fn stop(root: str, volumes: bool) needs { std.sys.Process, std.sys.Stdio } 
 }
 
 priv fn show_plan(plan: ciforge.plan.Plan, c: ciforge.config.Config, tags: Vec<str>, start: Vec<str>) needs { std.sys.Stdio } {
-    let out = "steps run in ${c.worker_image}; steps with nothing left to wait for run at the same time\n\n"
+    let out = "steps run ${if c.host { "with this machine's own tools" } else { "in ${c.worker_image}" }}; steps with nothing left to wait for run at the same time\n\n"
     for s in plan.steps {
         let after: Vec<str> = []
         for n in s.needs { after.push(plan.steps[n].name.clone()) }
@@ -190,7 +218,9 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { std.sys.Fs, std.s
         if info.id.is_empty() && (i == 0 || (i == 1 && native)) { info = need_image(names[i])? }
         infos.push(info)
     }
-    let plan = ciforge.plan.make(p, c, ciforge.plan.Ids { worker: infos[0].id.clone(), base: if native { infos[1].id.clone() } else { "" } })?
+    let worker_id = infos[0].id.clone()
+    if c.host { worker_id.push(machine_facts(c, p.pm)?) }
+    let plan = ciforge.plan.make(p, c, ciforge.plan.Ids { worker: worker_id, base: if native { infos[1].id.clone() } else { "" } })?
     let n = plan.steps.len()
 
     // which steps were asked for, and what they need
@@ -225,7 +255,7 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { std.sys.Fs, std.s
             for d in plan.steps[i].needs { wanted[d] = true }
         }
     }
-    let worker_name = ciforge.worker.name_for(p.root, infos[0].id)
+    let worker_name = ciforge.worker.name_for(p.root, if c.host { "${infos[0].id} host" } else { infos[0].id.clone() })
     let worker = ciforge.worker.Worker { name: worker_name.clone(), jobs: 1 }
     let owner = "0:0"
     if misses {
@@ -235,7 +265,10 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { std.sys.Fs, std.s
         private_dir("$cache/logs/$worker_name")?
         let ids = run(["id", "-u"], "")?
         owner = "${ids.stdout.trim()}:0"
-        worker = ciforge.worker.ensure(worker.name, c.worker_image, p.root, cache, if o.jobs > 0 { o.jobs } else { c.jobs })?
+        worker = ciforge.worker.ensure(worker.name, c.worker_image, p.root, cache, if o.jobs > 0 { o.jobs } else { c.jobs }, if c.host { machine_root() } else { "" })?
+        if c.host {
+            worker.host_env = ["CIFORGE_PATH=${std.sys.Env.var("PATH") ?? ""}", "CIFORGE_JAVA_HOME=${std.sys.Env.var("JAVA_HOME") ?? ""}"]
+        }
     }
     let ctx = ciforge.engine.Context {
         root: p.root.clone(), cache: cache.clone(), worker, owner, base_name: c.image.base.clone(), base_id: infos[1].id.clone(), arch: infos[1].arch.clone(),

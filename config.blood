@@ -46,6 +46,10 @@ pub struct Config {
     pub jar: str = ""
     /// Empty: chosen from the project type.
     pub worker_image: str = ""
+    /// `[worker] image = "host"`: steps use this machine's tools instead of an image's.
+    pub host: bool = false
+    /// With `host`: extra commands whose version matters to the cache.
+    pub tools: Vec<str> = []
     /// 0 = decide from Docker's CPUs and memory.
     pub jobs: u64 = 0
     pub scripts: Vec<str> = ["lint", "test", "build"]
@@ -162,6 +166,8 @@ priv fn image(v: toml.Value) -> ImageCfg fails { ciforge.Error } {
 
 /// Fills in the images that depend on what kind of project this is.
 pub fn Config.settle(mut c: Config, pm: str, java: u64) {
+    // the standard image still sets steps up and installs what goes into the final image
+    if c.worker_image == "host" { c.host = true; c.worker_image = "" }
     if pm == "maven" {
         if c.worker_image.is_empty() { c.worker_image = "maven:3.9-eclipse-temurin-$java" }
         if c.image.base.is_empty() { c.image.base = "eclipse-temurin:$java-jre" }
@@ -188,6 +194,7 @@ pub fn parse(src: str) -> Config fails { ciforge.Error } {
             for w in entries(val, "worker")? {
                 let (wk, wv) = w
                 if wk == "image" { c.worker_image = text(wv, "worker.image")? }
+                else if wk == "tools" { c.tools = texts(wv, "worker.tools")? }
                 else if wk == "jobs" { c.jobs = count(wv, "worker.jobs")? }
                 else { fail bad("unknown setting `worker.$wk`") }
             }
@@ -235,6 +242,7 @@ pub fn parse(src: str) -> Config fails { ciforge.Error } {
             fail bad("unknown table `$k`")
         }
     }
+    if !c.tools.is_empty() && c.worker_image != "host" { fail bad("`worker.tools` only works with `worker.image = \"host\"`") }
     c
 }
 
@@ -249,4 +257,13 @@ test "config overrides" {
 test "unknown settings are refused" {
     let msg = try { let _ = parse("[step.test]\nrunn = \"x\"\n")?; "" } catch { ciforge.Error { what } => what }
     assert msg.contains("step.test.runn")
+}
+
+test "host worker" {
+    let c = parse("[worker]\nimage = \"host\"\ntools = [\"protoc\"]\n")?
+    c.settle("maven", 17)
+    assert c.host
+    assert c.worker_image == "maven:3.9-eclipse-temurin-17"
+    let msg = try { let _ = parse("[worker]\ntools = [\"protoc\"]\n")?; "" } catch { ciforge.Error { what } => what }
+    assert msg.contains("worker.tools")
 }

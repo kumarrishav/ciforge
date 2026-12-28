@@ -81,6 +81,27 @@ To give variables to every step, use `[project] pass_env`. Keep secrets on the s
 
 In GitHub Actions, secrets aren't in the shell until the workflow puts them there with `env:`.
 
+### Variables from one step to the next
+
+A step can hand variables to the steps after it by adding `KEY=value` lines to the file named in `$CIFORGE_ENV`:
+
+```toml
+[step.version]
+run = "echo VERSION=$(node -p 'require(\"./package.json\").version') >> $CIFORGE_ENV"
+
+[step.notes]
+run = "echo Release $VERSION"
+needs = ["version"]
+```
+
+- They reach every step that `needs` this one, directly or through other steps. Steps without that link may run at the
+  same time, so they get nothing.
+- They are saved with the step's result, so they arrive even when the step is cached.
+- A step's `env` and `pass_env`, and the global ones, win over them. Between two needed steps, the later one in `needs` wins.
+- Values are one line each. A line that isn't `KEY=value` fails the step. For more than 64 KiB, use `outputs`.
+- Don't write secrets there: values are stored in ciforge's cache. Use `pass_env`.
+- They aren't passed to `[install]`, the image, or an `[image] run` command.
+
 ### Services on the host machine
 
 Inside a step, `localhost` is the container. Use `host.docker.internal` to reach the machine that runs ciforge. On Linux
@@ -112,8 +133,31 @@ to stay enabled and without its own `outputs`.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `image` | `node:22-slim` or `maven:3.9-eclipse-temurin-VERSION` | Where steps run. Must be based on Debian or Ubuntu |
+| `image` | `node:22-slim` or `maven:3.9-eclipse-temurin-VERSION` | Where steps run. Must be based on Debian or Ubuntu. `"host"` uses this machine's tools: see below |
+| `tools` | none | With `"host"`: other commands your steps use, such as `["protoc"]` |
 | `jobs` | one per CPU, at most one per GiB of Docker's memory | Steps to run at once |
+
+### Using the machine's own tools
+
+On a CI machine that already has everything installed:
+
+```toml
+[worker]
+image = "host"
+tools = ["protoc", "python3"]
+```
+
+Steps then use the machine's Node.js or Java, its `PATH` and `JAVA_HOME`, and anything else installed there. They keep
+their private copy of the project folder and see the rest of the machine read-only, so parallel steps still can't disturb
+each other.
+
+- **Linux only**, and Docker must run on the same machine. It doesn't work from inside a CI job's own container.
+- **Name your tools.** ciforge reruns steps when Node.js, npm, pnpm, Java, Maven or a command in `tools` is upgraded. It
+  can't notice changes to anything you don't list.
+- **Steps can read the machine's files**, including the home folder of the user who runs ciforge, with its keys and
+  tokens. Use it only where you trust every package in the build.
+- `/tmp`, `/run`, `/app` and `/cache` are ciforge's own inside a step, so tools there and the Docker socket aren't available.
+- Production dependencies (`prod-deps`) still install in the standard container, so native packages match the image.
 
 ## Command line
 

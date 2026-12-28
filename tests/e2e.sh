@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end checks against real Docker. Usage: tests/e2e.sh [group...]
-# Groups: steps image pnpm push maven. Each uses its own folder, cache and worker.
+# Groups: steps image pnpm push maven host. Each uses its own folder, cache and worker.
 set -uo pipefail; esc=$'\033'
 here=$(cd "$(dirname "$0")/.." && pwd); bin=$here/ciforge
-groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven)
+groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven host)
 if [ ${#groups[@]} -gt 1 ]; then
   pids=(); for g in "${groups[@]}"; do "$0" "$g" & pids+=($!); done
   rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc
@@ -13,6 +13,7 @@ unset FORCE_COLOR NO_COLOR GITHUB_ACTIONS; export CIFORGE_CACHE=$T/cache; fails=
 cleanup() {
   "$bin" clean -C "$P" >/dev/null 2>&1
   [ "$g" = push ] && docker rm -f cf-e2e-registry >/dev/null 2>&1
+  [ -z "${CIFORGE_HOST_ROOT:-}" ] || docker volume rm "$CIFORGE_HOST_ROOT" >/dev/null 2>&1
   docker images -q "$img" "localhost:38555/$img" 2>/dev/null | sort -u | xargs -r docker rmi -f >/dev/null 2>&1
   rm -rf "$T"
 }
@@ -68,6 +69,31 @@ steps)
   sed -i.bak 's/"test":"[^"]*"/"test":"echo test-$APP_ONE-$MODE-$LEVEL-"/' "$P/package.json"
   APP_ONE=1 run -v lint test; ok "global variables reach every step, and a step's own win" 'has lint-1-all-own- && has test-1-all-all-'
   APP_ONE=2 run -v lint test; ok "a global variable's new value reruns the steps" 'has lint-2-all-own- && has test-2-all-all-'
+  cat > "$P/ciforge.toml" <<'E'
+[step.version]
+run = '''echo "VERSION=1.2 it's \$HOME" >> $CIFORGE_ENV; echo MODE=dev >> $CIFORGE_ENV'''
+[step.mid]
+run = "echo mid-$VERSION-; echo MODE=mid >> $CIFORGE_ENV"
+needs = ["version"]
+[step.last]
+run = "echo last-$VERSION-$MODE-"
+needs = ["mid"]
+[step.own]
+run = "echo own-$MODE-"
+needs = ["version"]
+[step.own.env]
+MODE = "mine"
+[step.apart]
+run = "echo apart-$VERSION-"
+E
+  run -v version mid last own apart
+  ok "variables reach later steps, through steps in between" "has \"mid-1.2 it's \\\$HOME-\" && has \"last-1.2 it's \\\$HOME-mid-\""
+  ok "a step's own value wins, and unrelated steps get nothing" 'has own-mine- && has apart--'
+  # no backup file in the project: that would be a changed input
+  sed 's/echo last/echo again/' "$P/ciforge.toml" > "$T/new.toml"; cp "$T/new.toml" "$P/ciforge.toml"; run -v last
+  ok "variables from cached steps still arrive" "has 'mid          cached' && has \"again-1.2 it's \\\$HOME-mid-\""
+  printf '[step.lint]\nrun = "echo oops >> $CIFORGE_ENV"\n' > "$P/ciforge.toml"
+  run lint; ok "a bad line fails the step" '[ $code = 1 ] && has "KEY=value"'
   printf '[step.lint]\nrun = "getent hosts host.docker.internal"\n' > "$P/ciforge.toml"
   run lint; ok "steps can find the host machine" '[ $code = 0 ]'
   run clean; root=$(cd "$P" && pwd -P)
@@ -102,6 +128,24 @@ push)
   docker rmi -f "localhost:38555/$img:v1" >/dev/null 2>&1
   out+=$(docker run --rm "localhost:38555/$img:v1" 2>&1); ok "the pushed image pulls and runs" 'has "hello nobody 1000"'
   ;;
+host)
+  if [ "$(uname)" != Linux ]; then
+    # no Linux machine here, so a volume plays one; the tools also have to exist on this Mac
+    export CIFORGE_HOST_ROOT=cf-e2e-host-$$
+    docker run --rm -v "$CIFORGE_HOST_ROOT:/r" node:22-slim sh -c 'cp -a /bin /lib* /usr /etc /home /r/; printf "#!/bin/sh\necho git version fake\n" > /r/usr/bin/git; chmod +x /r/usr/bin/git; mkdir -p /r/var /r/run'
+    export PATH=$PATH:/usr/local/bin:/usr/bin:/bin
+  fi
+  app '{"lint":"git --version","test":"test -f a.js","build":"mkdir -p dist && cp a.js dist/","start":"node dist/a.js"}'
+  printf '[worker]\nimage = "host"\ntools = ["git"]\n' > "$P/ciforge.toml"
+  run -v; ok "steps use a tool from the machine" '[ $code = 0 ] && has "git version"'
+  out=$(docker run --rm "$img"); ok "the image works" 'has "hello nobody"'
+  run; ok "cached" 'has " 0 ran"'
+  printf '[worker]\nimage = "host"\n[step.lint]\nrun = "[ ! -e /h ] && [ ! -e /w ] && [ ! -e /host ] && ! touch $HOME/cf-e2e-was-here && ! touch /usr/cf-e2e && touch /tmp/x here && getent hosts registry.npmjs.org host.docker.internal && id -u && grep CapEff /proc/self/status"\npass_env = ["HOME"]\n' > "$P/ciforge.toml"
+  run -v lint; ok "steps can't change the machine or see the cache, and have DNS" '[ $code = 0 ] && has "0000000000000000" && has registry.npmjs.org'
+  ok "the project folder is untouched" '[ ! -e "$P/here" ] && [ ! -e "$P/dist" ]'
+  printf '[worker]\nimage = "host"\ntools = ["no-such-tool"]\n' > "$P/ciforge.toml"
+  run; ok "a missing tool is named" '[ $code != 0 ] && has no-such-tool'
+  ;;
 maven)
   # two modules, no framework: a library and an app whose manifest points at target/lib
   mkdir -p "$P"/{core,cli}/src/main/java/x
@@ -119,7 +163,12 @@ maven)
   echo "note maven: rebuilt image is $([ "$a" = "$b" ] && echo identical || echo different)"
   echo 'package x; class Broken {' > "$P/core/src/main/java/x/Broken.java"
   run; ok "a compile error fails and shows why" '[ $code = 1 ] && has "COMPILATION ERROR" && has "- image"'
-  rm "$P/core/src/main/java/x/Broken.java"; echo '{}' > "$P/package.json"
+  rm "$P/core/src/main/java/x/Broken.java"
+  if [ "$(uname)" = Linux ] && command -v mvn >/dev/null; then
+    printf '[worker]\nimage = "host"\n' > "$P/ciforge.toml"
+    run; out+=$(docker run --rm "$img" 2>&1); ok "builds with the machine's own Maven" '[ $code = 0 ] && has "hello from core"'
+  fi
+  echo '{}' > "$P/package.json"
   run plan; ok "a mixed folder asks which project to build" '[ $code = 2 ] && has "project] type"'
   ;;
 *) echo "unknown group $g"; exit 2;;

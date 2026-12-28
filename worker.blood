@@ -11,6 +11,14 @@ set -eu
 run=$1 tree=$2 deps=$3 key=$4 collect=$5 limit=$6 nout=$7 owner=$8; shift 8
 die() { echo "ciforge: $*" >&2; exit 97; }
 umask 022
+uid=1000 host=
+# /h is the machine's own root, read-only: see `ensure`
+if [ -d /h ]; then
+  # its tools may live in a home folder only their owner can read
+  [ "${owner%%:*}" = 0 ] || uid=${owner%%:*}
+  # what `prod` installs runs in the image, so it is installed in one too
+  [ "$collect" = prod ] || host=1
+fi
 R=/w/run/$run
 trap 'rm -rf "$R"' EXIT
 mkdir -p "$R/up" "$R/work" "$R/tmp" /w/src /w/out /w/deps /w/cache /w/gz
@@ -24,7 +32,7 @@ unpack() {
   [ -d "$2" ] && return 0
   t=$(mktemp -d "$2.XXXXXX")
   tar xf "$1" -C "$t" --strip-components=1 || die "cannot unpack $1"
-  chown -R 1000:1000 "$t"; chmod 755 "$t"
+  chown -R "$uid:$uid" "$t"; chmod 755 "$t"
   mv -T "$t" "$2" 2>/dev/null || rm -rf "$t"
 }
 unpack "/host/src/$tree.tar" "/w/src/$tree"
@@ -37,25 +45,61 @@ if [ -n "$deps" ]; then
   lower=$lower:/w/deps/$deps
 fi
 case $collect in deps|prod) cache=rw;; *) cache=${CIFORGE_CACHE_MODE:-ro};; esac
-chown 1000:1000 "$R/up" "$R/tmp" /w/cache
-export R lower limit cache
+chown "$uid:$uid" "$R/up" "$R/tmp" /w/cache
+export R lower limit cache uid host
 
 rc=0
 unshare --mount --pid --fork --kill-child --mount-proc bash -c '
   set -eu
-  mkdir -p /app /cache
-  mount -t overlay overlay -o "lowerdir=$lower,upperdir=$R/up,workdir=$R/work" /app
-  mount --bind /w/cache /cache
-  [ "$cache" = rw ] || mount -o remount,bind,ro /cache
-  mount --bind "$R/tmp" /tmp
-  umount /host; umount -l /w
+  N=
+  if [ -n "$host" ]; then
+    # a root made of the machine folders, minus the ones a step gets its own version of
+    N=/mnt; mount -t tmpfs -o mode=755 tmpfs $N
+    for p in /h/* /h/.[!.]*; do
+      n=${p##*/}
+      case $n in proc|sys|dev|run|tmp|app|cache) continue;; esac
+      if [ -L "$p" ]; then cp -P "$p" "$N/$n"
+      elif [ -d "$p" ]; then mkdir "$N/$n"; mount --rbind "$p" "$N/$n"; fi
+    done
+    mkdir -p $N/proc $N/sys $N/dev $N/run $N/tmp
+    for n in proc sys dev; do mount --rbind /$n $N/$n; done
+    # DNS and host names from Docker; resolv.conf is often a link into /run
+    f=$N/etc/resolv.conf
+    if [ -L "$f" ]; then
+      l=$(readlink "$f")
+      case $l in /*) f=$N$l;; *) f=$N/etc/$l;; esac
+      mkdir -p "$(dirname "$f")"; [ -e "$f" ] || touch "$f"
+    fi
+    mount --bind /etc/resolv.conf "$f"; mount --bind /etc/hosts $N/etc/hosts
+  fi
+  mkdir -p $N/app $N/cache
+  mount -t overlay overlay -o "lowerdir=$lower,upperdir=$R/up,workdir=$R/work" $N/app
+  mount --bind /w/cache $N/cache
+  [ "$cache" = rw ] || mount -o remount,bind,ro $N/cache
+  mount --bind "$R/tmp" $N/tmp
+  l=$limit u=$uid h=$host p=${CIFORGE_PATH:-} j=${CIFORGE_JAVA_HOME:-}
+  unset R lower limit cache uid host OLDPWD CIFORGE_CACHE_MODE CIFORGE_PATH CIFORGE_JAVA_HOME
+  if [ -n "$h" ]; then
+    # settings of the worker image, which mean nothing here
+    unset JAVA_HOME JAVA_VERSION MAVEN_HOME MAVEN_CONFIG NODE_VERSION YARN_VERSION
+    [ -z "$j" ] || export JAVA_HOME=$j
+    cd $N
+    exec chroot . /usr/bin/env -C /app PATH="$p" setpriv --reuid "$u" --regid "$u" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
+      timeout -k 5 "$l" sh -c "$CIFORGE_CMD"
+  fi
+  umount /host; umount -l /w; [ ! -d /h ] || umount -l /h
   cd /app
-  l=$limit; unset R lower limit cache OLDPWD CIFORGE_CACHE_MODE
-  exec setpriv --reuid 1000 --regid 1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
+  exec setpriv --reuid "$u" --regid "$u" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
     timeout -k 5 "$l" sh -c "$CIFORGE_CMD"
 ' || rc=$?
 [ $rc -ne 124 ] || echo "ciforge: stopped after ${limit}s (raise \`timeout\` to allow longer)" >&2
 [ $rc -eq 0 ] || exit $rc
+# variables for later steps; the step is over, so nothing can swap this file while we read it
+v=$R/tmp/ciforge-env
+if [ -s "$v" ] && [ ! -L "$v" ] && [ -f "$v" ]; then
+  [ "$(stat -c %s "$v")" -le 65536 ] || die "\$CIFORGE_ENV holds more than 64 KiB; pass big values as files"
+  (umask 077; cat "$v" > "/host/tmp/$run.env"); chown "$owner" "/host/tmp/$run.env"
+fi
 
 set -o pipefail
 cd "$R/up"
@@ -79,8 +123,8 @@ pack() {
 }
 # unjar DIR [FILE]: opens $jar; the archive is build output, so open it without privileges
 unjar() {
-  mkdir -p "$1"; chown 1000:1000 "$1"
-  (cd "$1" && shift && setpriv --reuid 1000 --regid 1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
+  mkdir -p "$1"; chown "$uid:$uid" "$1"
+  (cd "$1" && shift && setpriv --reuid "$uid" --regid "$uid" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
     jar -J-XX:TieredStopAtLevel=1 xf "$jar" "$@") || die "cannot open $jar"
 }
 # manifest FILE KEY: long lines are folded with a leading space
@@ -156,6 +200,8 @@ pack "$R/up" "$R/list" "$kind"
 pub struct Worker {
     pub name: str
     pub jobs: u64
+    /// Where the machine's tools are, when steps use them.
+    pub host_env: Vec<str> = []
 }
 
 pub struct Job {
@@ -187,25 +233,43 @@ pub fn name_for(root: str, image_id: str) -> str {
     "ciforge-${h[0..12].clone()}"
 }
 
+/// Docker may run elsewhere, such as outside the container this CI job is in. Then `/h` is some
+/// other machine. The container is replaced on the next run, because `info` isn't written.
+priv fn check_machine(name: str, cache: str, compare: bool) needs { std.sys.Process, std.sys.Fs } fails { ciforge.Error } {
+    ciforge.write_atomic("$cache/worker/here", "w", std.bytes.of_str(name))?
+    let script: str = r#"
+if [ "$3" = true ] && [ "$(cat "/h$1/worker/here" 2>/dev/null)" != "$2" ]; then echo "Docker runs on another machine, or outside this container"; exit 1; fi
+for t in env setpriv timeout; do [ -x "/h/usr/bin/$t" ] || { echo "/usr/bin/$t is missing"; exit 1; }; done
+"#
+    let r = ciforge.run(["docker", "exec", "$name", "bash", "-c", "$script", "check", "$cache", "$name", if compare { "true" } else { "false" }], "")?
+    if !ciforge.succeeded(r) {
+        fail ciforge.Error { what: "can't use this machine's tools: ${r.stdout.trim()}. Set `worker.image` to an image instead" }
+    }
+}
+
 /// Bump when the `docker run` options below change. Older containers are then replaced, and the
 /// volume with their installed dependencies is kept.
 priv const OPTIONS: str = "2"
 
 /// Starts the worker if it isn't running. The first start also asks how big Docker is.
-pub fn ensure(name: str, image: str, root: str, cache: str, jobs: u64) -> Worker needs { std.sys.Process, std.sys.Fs } fails { ciforge.Error } {
+/// With `machine` set, that folder (normally `/`) is where steps find their tools.
+pub fn ensure(name: str, image: str, root: str, cache: str, jobs: u64, machine: str) -> Worker needs { std.sys.Process, std.sys.Fs } fails { ciforge.Error } {
     let info = "$cache/worker/$name"
     let state = ciforge.run(["docker", "inspect", "--type", "container", "--format", "{{.State.Running}} {{index .Config.Labels \"ciforge.options\"}}", "$name"], "")?
     let known = ciforge.read_opt(info)
     let current = state.stdout.trim().ends_with(" $OPTIONS")
     if !ciforge.succeeded(state) || !current || known.is_none() {
         let _ = ciforge.run(["docker", "rm", "-f", "$name"], "")?
-        let r = ciforge.run([
+        let start: Vec<str> = [
             "docker", "run", "-d", "--init", "--name", "$name", "--label", "ciforge.root=$root", "--label", "ciforge.options=$OPTIONS",
             // Docker Desktop has this name already; Docker on Linux needs it added
             "--add-host", "host.docker.internal:host-gateway",
             "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "--security-opt", "seccomp=unconfined",
-            "-v", "$name:/w", "-v", "$cache:/host", "$image", "sleep", "infinity",
-        ], "")?
+            "-v", "$name:/w", "-v", "$cache:/host",
+        ]
+        if !machine.is_empty() { start.push("-v"); start.push("$machine:/h:ro") }
+        for x in ["$image", "sleep", "infinity"] { start.push(x.clone()) }
+        let r = ciforge.run(start, "")?
         if !ciforge.succeeded(r) { fail ciforge.Error { what: "cannot start the worker container:\n${r.stderr.trim()}" } }
         let probe = ciforge.run(["docker", "exec", "$name", "bash", "-c",
             "for t in unshare setpriv timeout tar gzip mount; do command -v $$t >/dev/null || { echo missing $$t; exit 1; }; done; corepack enable >/dev/null 2>&1; echo $$(nproc) $$(awk '/MemTotal/{print int($$2/1024)}' /proc/meminfo)"], "")?
@@ -213,6 +277,7 @@ pub fn ensure(name: str, image: str, root: str, cache: str, jobs: u64) -> Worker
             fail ciforge.Error { what: "worker image `$image` can't run steps (${probe.stdout.trim()}${probe.stderr.trim()}). Use a Debian or Ubuntu based image" }
         }
         ciforge.mkdirs("$cache/worker")?
+        if !machine.is_empty() { check_machine(name, cache, machine == "/")? }
         ciforge.write_atomic(info, "w", std.bytes.of_str(probe.stdout.trim()))?
         return Worker { name: name.clone(), jobs: pick_jobs(probe.stdout, jobs) }
     }
@@ -236,7 +301,7 @@ pub fn pick_jobs(probe: str, asked: u64) -> u64 {
 
 /// Runs one step. stdout and stderr come back interleaved in `stdout`.
 pub fn exec(w: Worker, j: Job, owner: str) -> std.sys.Output needs { std.sys.Process } fails { ciforge.Error } {
-    let a: Vec<str> = ["docker", "exec", "-e", "CI=true", "-e", "HOME=/tmp", "-e", "npm_config_update_notifier=false",
+    let a: Vec<str> = ["docker", "exec", "-e", "CI=true", "-e", "HOME=/tmp", "-e", "CIFORGE_ENV=/tmp/ciforge-env", "-e", "npm_config_update_notifier=false",
         "-e", "COREPACK_HOME=/cache/corepack", "-e", "COREPACK_ENABLE_DOWNLOAD_PROMPT=0", "-e", "npm_config_store_dir=/cache/pnpm"]
     a.push("-e")
     a.push(if j.collect == "deps" || j.collect == "prod" { "npm_config_cache=/cache/npm" } else { "npm_config_cache=/tmp/.npm" })
@@ -246,6 +311,7 @@ pub fn exec(w: Worker, j: Job, owner: str) -> std.sys.Output needs { std.sys.Pro
             "MAVEN_ARGS=-Dmaven.repo.local=/cache/m2 -Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-gav",
             "MAVEN_OPTS=-Duser.home=/tmp -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xshare:auto"] { a.push("-e"); a.push(e.clone()) }
     }
+    for e in w.host_env { a.push("-e"); a.push(e.clone()) }
     for e in j.env { a.push("-e"); a.push(e.clone()) }
     // the name alone: docker reads the value from our environment, so it never shows in `ps`
     for e in j.pass_env { a.push("-e"); a.push(e.clone()) }

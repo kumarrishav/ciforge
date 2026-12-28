@@ -27,6 +27,7 @@ $ ciforge
 - **Cached by content.** A step whose inputs didn't change doesn't run. README edits trigger nothing.
 - **No `docker build`.** ciforge writes image layers itself and hands Docker only the new ones.
 - **Clear output.** Live timers in a terminal, plain lines in CI, and errors at the end where you can find them.
+- **Your tools or ours.** Steps run in a standard image, your own image, or with a Linux CI machine's own tools.
 - **Everything can be replaced.** Any command, the images, or the whole Docker step.
 
 > [!WARNING]
@@ -62,7 +63,7 @@ Two samples are included: `ciforge -C examples/node-api` and `ciforge -C example
 
 | Documentation | |
 |---|---|
-| [Getting started](docs/getting-started.md) | Node.js and Maven projects, pushing, running in CI, common problems |
+| [Getting started](docs/getting-started.md) | Node.js and Maven projects, recipes, pushing, running in CI, common problems |
 | [Configuration](docs/configuration.md) | Every `ciforge.toml` setting and command-line option |
 | [How it works](docs/how-it-works.md) | Caching, scheduling, isolation and image layers |
 | [Contributing](CONTRIBUTING.md) | Building, testing and code layout |

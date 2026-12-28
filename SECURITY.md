@@ -12,7 +12,8 @@ cache. That keeps ordinary steps apart. It is not a boundary against hostile cod
 - ciforge is written in a pre-alpha language and hasn't been reviewed independently.
 
 Variables in `pass_env` reach the step without appearing in process lists. A step can still print them, and `-v` shows
-its output, and logs are kept in `~/.cache/ciforge/logs`, readable only by your user.
+its output. With `[worker] image = "host"`, steps can also read whatever the user running ciforge can read, including SSH
+keys and cloud credentials. Values written to `$CIFORGE_ENV` are stored in `~/.cache/ciforge`, and logs are kept in `~/.cache/ciforge/logs`, readable only by your user.
 
 ## Reporting a problem
 
