@@ -12,7 +12,7 @@ blood check                              # types and ownership
 blood test                               # unit tests
 blood build ciforge.main -o ./ciforge
 tests/e2e.sh                             # real pipelines in Docker; needs npm for the pnpm group
-tests/e2e.sh steps                       # one group: steps, image, pnpm, push, maven, host, prune or native
+tests/e2e.sh steps                       # one group; the script's first lines list them all
 tests/screen.py 80 30 3 ./ciforge -C examples/node-api   # what a terminal shows after 3s and at the end
 tests/bench.sh                           # compare with npm ci plus docker build
 ```
@@ -45,5 +45,7 @@ machine's own tools; on a Mac, a Docker volume plays that machine. `native` test
 
 - **No wrong cache hits.** Anything that can change a step's result belongs in its key.
 - **No config needed** for ordinary projects, and a way to override every default.
+- GitHub checks every push on Ubuntu, and `main` on a Mac once a day. For changes to how steps run on a Mac, run
+  `tests/e2e.sh native cachenative partsnative` on one first.
 - A test for each fix: a unit test for planning and parsing, `tests/e2e.sh` for anything that touches Docker.
 - Documentation that matches the behaviour.
