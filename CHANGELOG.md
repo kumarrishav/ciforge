@@ -2,7 +2,10 @@
 
 ## 0.1.1
 
-- Without Docker, steps run directly on the machine, also on Linux. Only the image is skipped, with a warning
+- **On Linux, steps run directly on the machine**, as they already did on a Mac. Docker no longer puts a sandbox around
+  them: `HOME` and `localhost` are the machine's own, and steps can change files elsewhere. For a container, set
+  `[worker] image`
+- Without Docker, only the image is skipped, with a warning
 
 ## 0.1.0
 

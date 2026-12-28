@@ -21,8 +21,8 @@ tests/screen.py 80 30 3 ./ciforge -C examples/node-api   # what a terminal shows
 tests/bench.sh                           # compare with npm ci plus docker build
 ```
 
-Most groups set `CIFORGE_WORKER_IMAGE`, which replaces the default worker, to test containers. `host` tests a Linux
-machine's own tools; on a Mac, a Docker volume plays that machine. `native` tests a Mac's own tools, and only runs there.
+Most groups set `CIFORGE_WORKER_IMAGE`, which replaces the default worker, to test containers. `native`, `cachenative` and
+`partsnative` test the machine's own tools, which is the default.
 
 `blood guide` explains the language.
 
@@ -45,7 +45,7 @@ rerun that job, or build it on a Mac: `scripts/pack.sh ./ciforge ciforge-macos-a
 | `plan.blood` | Steps, order and cache keys. Runs nothing |
 | `engine.blood` | Schedules and runs steps |
 | `worker.blood` | The worker container and the sandbox script |
-| `native.blood` | Running steps directly on a Mac |
+| `native.blood` | Running steps directly on the machine |
 | `image.blood` | Image layers, config and manifest |
 | `ui.blood` | Live view, plain output and color |
 | `prune.blood` | Removing old results, workers and downloads |

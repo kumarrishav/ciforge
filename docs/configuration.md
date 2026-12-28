@@ -283,8 +283,7 @@ needs = ["version"]
 
 ### Services on the host machine
 
-On a Mac, steps use `localhost` as usual, unless `[worker] image` names an image. On Linux, and in any container,
-`localhost` is the container: use `host.docker.internal` to reach the machine that runs ciforge. On Linux the service has to accept connections from Docker's network, not only from `127.0.0.1`.
+Steps use `localhost` as usual, unless `[worker] image` names an image. In a container, `localhost` is the container: use `host.docker.internal` to reach the machine that runs ciforge. On Linux the service then has to accept connections from Docker's network, not only from `127.0.0.1`.
 
 File patterns: `*` and `?` stay within one folder, `**` crosses folders, a folder name means everything in it, and `!pattern`
 takes files out again.
@@ -319,20 +318,21 @@ Shares results between machines, through a folder or your own storage. See [Cach
 |---|---|---|
 | `image` | `"host"` | Where steps find their tools: `"host"` is this machine. Otherwise an image based on Debian or Ubuntu |
 | `tools` | none | With `"host"`: commands whose upgrade should rerun your steps, such as `["protoc"]`. Never needed for access |
-| `jobs` | one per CPU, at most one per GiB of memory (Docker's, or half the Mac's) | Steps to run at once |
+| `jobs` | one per CPU, at most one per GiB of memory (on a Mac, half of it counts) | Steps to run at once |
 
 ### Using the machine's own tools
 
 This is the default, and needs no setting. Steps use the Node.js or Java that is installed, your `PATH` and `JAVA_HOME`,
 and any other command on the machine. If the project's tools aren't installed, ciforge says which one is missing.
 
-| | Linux | Mac |
-|---|---|---|
-| Project files | a private copy for each step | a private copy for each step |
-| The rest of the machine | readable, not changeable | **readable and changeable**, as when you run the command yourself |
-| `HOME` | `/tmp`, private to the step | your home folder, so `~/.npmrc` and `~/.m2` apply |
-| Docker | used as a sandbox around each step, if it's there; needed for `prod-deps` and `image` | needed only for `prod-deps` and `image` |
+Steps run directly on the machine, as when you type the commands yourself, on Linux and on a Mac, whether or not Docker is
+installed:
 
+- **Each step gets its own copy of the project** and of `node_modules`, so parallel steps don't disturb each other and your
+  folder stays as it is. A Mac's file system shares the data between copies. Most Linux disks can't, so there a large
+  `node_modules` takes a moment for every step.
+- **Everything else is the real machine.** `HOME` is your home folder, so `~/.npmrc` and `~/.m2` apply, `localhost` is
+  the machine, and steps can change files elsewhere.
 - **Every installed command works without listing it.** ciforge reruns steps when Node.js, npm, pnpm, Java or Maven is
   upgraded. If another tool's version changes what you build, add it: `tools = ["protoc"]`.
 - **Versions are yours to match.** The machine's Java must be at least the version in `pom.xml`, and Node.js the
@@ -340,24 +340,18 @@ and any other command on the machine. If the project's tools aren't installed, c
 - **The image always gets Linux packages.** `prod-deps` installs them in a standard Linux container, on every system.
 - **On a Mac, a build that keeps compiled Mac programs can't make an image.** ciforge stops and names the file. Use a
   container for such a project.
-- **On Linux**, `/tmp`, `/run`, `/app` and `/cache` are ciforge's own inside a step, so tools there and the Docker socket
-  aren't available. Inside a CI job's own container this works only [without Docker](#without-docker).
 
 ### Without Docker
 
-If Docker isn't installed or isn't running, for example inside a container, steps still run, directly on the machine:
+Only `prod-deps` and `image` need Docker. If it isn't installed or isn't running, for example inside a container, ciforge
+warns, runs all other steps, and passes if they do:
 
 ```console
 $ ciforge
-warning no Docker, so steps run directly on this machine, without a sandbox, and the image is skipped (...)
+warning no image, because Docker can't be used: cannot start `docker`; is it installed?
 ```
 
-- On Linux, everything in the Mac column above then applies: steps can change files outside the project, and `HOME` is yours.
-- Each step still gets its own copy of the project and of `node_modules`. Without Docker's file system this is a real copy
-  on most Linux disks, so large projects take longer.
-- `--push`, `--tag` and `ciforge image` ask for the image, so without Docker they stop with an error.
-- Results made with and without the sandbox are cached separately.
-- If `[worker] image` names an image, Docker is needed for every step.
+`--push`, `--tag` and `ciforge image` ask for the image, so without Docker they stop with an error.
 
 ### Using a container instead
 
@@ -369,7 +363,8 @@ image = "node:22-slim"
 ```
 
 Steps then see only the project and what's in the image. Choose this to get the same tool versions on every machine, or
-to keep the machine's files away from the packages you build with.
+to keep the machine's files away from the packages you build with. Docker is then needed for every step. It also makes the
+copies of `node_modules` instant on Linux.
 
 ## Command line
 

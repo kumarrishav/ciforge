@@ -165,5 +165,5 @@ it would skip files that it thinks are still there.
 Paths are inside the project. If a tool keeps its cache elsewhere, most have a setting or variable to move it, as Playwright
 does above.
 
-**You don't need this for packages.** `node_modules`, and Maven's downloads on Linux and in containers, are handled for you.
-On a Mac, Maven uses your own `~/.m2`, which ciforge never shares.
+**You don't need this for packages.** `node_modules`, and Maven's downloads in containers, are handled for you.
+On the machine itself, Maven uses your own `~/.m2`, which ciforge never shares.

@@ -99,10 +99,6 @@ priv fn image_name(pkg: str) -> str {
     if out.is_empty() { "app" } else { out }
 }
 
-/// `/`, except in ciforge's own tests of the Linux sandbox on a Mac, where a Docker volume plays
-/// the Linux machine.
-priv fn machine_root() -> str needs { std.sys.Env } { std.sys.Env.var("CIFORGE_HOST_ROOT") ?? "/" }
-
 /// Prints the version of each tool (`v:node`), or a hash of its file (`h:protoc`). Nothing about
 /// where it is or when it was installed, so that machines with the same tools share results.
 /// Answers are remembered in folder $1 until the file changes.
@@ -411,7 +407,7 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
         return 0
     }
 
-    let direct = c.host && !exists("/proc/version") && machine_root() == "/"
+    let direct = c.host
     let native = c.image.enabled && c.image.builder == "native"
     // steps that run directly on this machine don't need Docker; the image does
     let docker = !direct || (c.image.enabled && !image_off && (o.steps.is_empty() || o.steps.contains("image") || o.steps.contains("prod-deps")))
@@ -424,16 +420,15 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     if docker {
         let found = std.tasks.par_map(names) { n => try image_info(n) }
         let worker_used = !direct || (native && p.has_prod_deps)
-        if c.host { for f in found { if f is .Err(e) { trouble = e.what.clone() } } }
-        if !trouble.is_empty() { direct = true }
-        else { for i in 0..3u64 {
+        if direct { for f in found { if f is .Err(e) { trouble = e.what.clone() } } }
+        if trouble.is_empty() { for i in 0..3u64 {
             let info = match found[i] { .Ok(x) => x.clone(), .Err(e) => fail Error { what: e.what.clone() } }
             if info.id.is_empty() && ((i == 0 && worker_used) || (i == 1 && native)) { info = need_image(names[i])? }
             infos[i] = info
         } }
     }
     let worker_id = if direct { "native " } else { infos[0].id.clone() }
-    if c.host {
+    if direct {
         let facts = machine_facts(c, p.pm, p.root, cache)?
         let odd = node_mismatch(facts, p.node, if makes_image && native { c.image.base.clone() } else { "" })
         if !odd.is_empty() { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} $odd") }
@@ -449,14 +444,10 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     }
     // nothing else uses these
     if plan.index("image") is .Some(i) { if !plan.steps[i].skip.is_empty() && o.steps.is_empty() { if plan.index("prod-deps") is .Some(d) { asked[d] = false } } }
-    if !trouble.is_empty() {
-        let skips = makes_image && o.steps.is_empty() && !o.push && o.tag.is_empty()
-        if skips { for name in ["image", "prod-deps"] { if plan.index(name) is .Some(i) { asked[i] = false } } }
-        // on a Mac, steps never use Docker
-        let what = if exists("/proc/version") { "steps run directly on this machine, without a sandbox" } else { "" }
-        if skips { what = if what.is_empty() { "the image is skipped" } else { "$what, and the image is skipped" } }
+    if !trouble.is_empty() && makes_image && o.steps.is_empty() && !o.push && o.tag.is_empty() {
+        for name in ["image", "prod-deps"] { if plan.index(name) is .Some(i) { asked[i] = false } }
         let why = trouble.split("\n")
-        if !what.is_empty() { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} no Docker, so $what (${why[why.len() - 1]})") }
+        std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} no image, because Docker can't be used: ${why[why.len() - 1]}")
     }
     let hits: Vec<Option<ciforge.engine.Entry>> = []
     for s in plan.steps {
@@ -517,7 +508,9 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     let needs_worker = !direct
     if direct { for i in 0..n { if wanted[i] && hits[i].is_none() && plan.steps[i].collect == "prod" { needs_worker = true } } }
     let place: Option<ciforge.native.Place> = Option.None
-    let worker_name = ciforge.worker.name_for(p.root, if c.host && !direct { "${infos[0].id} host" } else { infos[0].id.clone() })
+    let worker_name = ciforge.worker.name_for(p.root, infos[0].id)
+    // the same with and without Docker, so that installed packages are found again
+    let place_name = if direct { ciforge.worker.name_for(p.root, "direct") } else { worker_name.clone() }
     let worker = ciforge.worker.Worker { name: worker_name.clone(), jobs: 1 }
     let owner = "0:0"
     if misses {
@@ -525,26 +518,23 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
         // logs can hold whatever a step printed, so they are for this user only
         private_dir("$cache/logs")?
         private_dir("$cache/live")?
-        private_dir("$cache/logs/$worker_name")?
+        private_dir("$cache/logs/$place_name")?
         let ids = run(["id", "-u"], "")?
         owner = "${ids.stdout.trim()}:0"
         if direct {
-            let there = ciforge.native.Place { dir: "$cache/native/$worker_name", cache: cache.clone(), run_tag: "r${std.sys.Process.pid()}-$t0", shell: ciforge.env.shell() }
+            let there = ciforge.native.Place { dir: "$cache/native/$place_name", cache: cache.clone(), run_tag: "r${std.sys.Process.pid()}-$t0", shell: ciforge.env.shell() }
             ciforge.native.prepare(there)?
             place = .Some(there)
         }
-        if needs_worker { worker = ciforge.worker.ensure(worker.name, c.worker_image, p.root, cache, if o.jobs > 0 { o.jobs } else { c.jobs }, if c.host && !direct { machine_root() } else { "" })? }
+        if needs_worker { worker = ciforge.worker.ensure(worker.name, c.worker_image, p.root, cache, if o.jobs > 0 { o.jobs } else { c.jobs })? }
         if direct { worker.jobs = ciforge.native.jobs(if o.jobs > 0 { o.jobs } else { c.jobs })? }
-        if c.host && !direct {
-            worker.host_env = ["CIFORGE_PATH=${std.sys.Env.var("PATH") ?? ""}", "CIFORGE_JAVA_HOME=${std.sys.Env.var("JAVA_HOME") ?? ""}"]
-        }
     }
     let shelf = if place is .Some(pl) { ciforge.store.Shelf { dir: pl.dir.clone(), blobs: "$cache/blobs" } }
         else { ciforge.store.Shelf { prefix: ["docker", "exec", "${worker.name}"], dir: "/w", blobs: "/host/blobs", owner: owner.clone() } }
     let ctx = ciforge.engine.Context {
         root: p.root.clone(), cache: cache.clone(), worker, owner, base_name: c.image.base.clone(), base_id: infos[1].id.clone(), arch: infos[1].arch.clone(),
         tags: tags.clone(), settings: ciforge.image.Settings { cmd: start.clone(), env: c.image.env.clone(), user: c.image.user.clone(), dir: if c.image.package.is_empty() { "/app" } else { "/app/${c.image.package}" } }, builder: c.image.builder.clone(),
-        run_tag: "r${std.sys.Process.pid()}-$t0", save: true, logs: "$cache/logs/${worker_name}", native: place, store: store.clone(), shelf: shelf.clone(), fresh: o.no_cache,
+        run_tag: "r${std.sys.Process.pid()}-$t0", save: true, logs: "$cache/logs/${place_name}", native: place, store: store.clone(), shelf: shelf.clone(), fresh: o.no_cache,
         put: store.is_some() && may_put(c)?, gone: gone.clone(),
     }
     let t1 = now_ms()

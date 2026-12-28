@@ -219,12 +219,11 @@ pass_env = ["DATABASE_URL"]
 ```
 
 ```sh
-export DATABASE_URL="postgres://user:pass@localhost:5432/mydb"              # on a Mac
-export DATABASE_URL="postgres://user:pass@host.docker.internal:5432/mydb"   # on Linux
+export DATABASE_URL="postgres://user:pass@localhost:5432/mydb"
 ciforge test
 ```
 
-On Linux a step has its own network, where `localhost` is not your machine.
+If `[worker] image` names an image, use `host.docker.internal` instead of `localhost`.
 
 ### Only rerun lint when source files change
 

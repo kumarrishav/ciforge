@@ -1,27 +1,25 @@
 #!/usr/bin/env bash
 # End-to-end checks against real Docker. Usage: tests/e2e.sh [group...]
-# Groups: steps image pnpm push maven host prune native cache cachenative shapes parts partsnative. Each uses its own folder, cache and worker.
+# Groups: steps image pnpm push maven prune native cache cachenative shapes parts partsnative. Each uses its own folder, cache and worker.
 set -uo pipefail; esc=$'\033'
 here=$(cd "$(dirname "$0")/.." && pwd); bin=$here/ciforge
-groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven host prune native cache cachenative shapes parts partsnative)
+groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven prune native cache cachenative shapes parts partsnative)
 if [ ${#groups[@]} -gt 1 ]; then
   pids=(); for g in "${groups[@]}"; do "$0" "$g" & pids+=($!); done
   rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc
 fi
 g=${groups[0]}; T=$(mktemp -d "${TMPDIR:-/tmp}/ciforge-e2e.XXXXXX"); P=$T/p; mkdir -p "$P"
 unset FORCE_COLOR NO_COLOR GITHUB_ACTIONS GITHUB_REF_TYPE GITHUB_REF_NAME GITLAB_CI; export CIFORGE_CACHE=$T/cache; fails=0; img=cf-e2e-$g
-# the same checks on every system; the host group covers the Linux default
-case $g in host|native|cachenative|partsnative) ;; maven) export CIFORGE_WORKER_IMAGE=maven:3.9-eclipse-temurin-21;; *) export CIFORGE_WORKER_IMAGE=node:22-slim;; esac
+# most groups test containers; the native ones test this machine's own tools, the default
+case $g in native|cachenative|partsnative) ;; maven) export CIFORGE_WORKER_IMAGE=maven:3.9-eclipse-temurin-21;; *) export CIFORGE_WORKER_IMAGE=node:22-slim;; esac
 # Linux without Docker: a command that answers like one whose service is down
 nodocker=$T/bin; mkdir -p "$nodocker"
 if [ "$(uname)" != Darwin ]; then
   printf '#!/bin/sh\necho "Cannot connect to the Docker daemon" >&2; exit 1\n' > "$nodocker/docker"; chmod +x "$nodocker/docker"
-  case $g in cachenative|partsnative) PATH=$nodocker:$PATH;; esac
 fi
 cleanup() {
   "$bin" clean -C "$P" >/dev/null 2>&1
   [ "$g" = push ] && docker rm -f cf-e2e-registry >/dev/null 2>&1
-  [ -z "${CIFORGE_HOST_ROOT:-}" ] || docker volume rm "$CIFORGE_HOST_ROOT" >/dev/null 2>&1
   docker images --format '{{.Repository}}:{{.Tag}}' | grep -E "^(localhost:38555/)?$img:" | xargs -r docker rmi >/dev/null 2>&1
   rm -rf "$T"
 }
@@ -314,10 +312,10 @@ native)
   # no Docker in PATH: these steps must not need it
   for t in node npm; do ln -s "$(command -v $t)" "$nodocker/$t"; done
   real=$PATH; PATH=$nodocker:/usr/bin:/bin:/usr/sbin:/sbin
-  run -v lint test build; ok "steps run on this machine, without Docker" '[ $code = 0 ] && has "$(uname -s)" && has "3 ran"'
+  run -v lint test build; ok "steps run on this machine, without Docker" '[ $code = 0 ] && has "$(uname -s)" && has "3 ran" && ! has warning'
   run lint test build; ok "cached" 'has " 0 ran"'
   ok "the project folder is untouched" '[ ! -e "$P/dist" ]'
-  run; ok "without Docker only the image is skipped, with a warning" '[ $code = 0 ] && has "no Docker, so" && has "image is skipped" && has "✓ passed"'
+  run; ok "without Docker only the image is skipped, with a warning" '[ $code = 0 ] && has "warning no image, because Docker" && has "✓ passed"'
   run --push; ok "asking for the image without Docker is an error" '[ $code = 2 ] && has "needs Docker"'
   run --tag v1; ok "so is naming a tag for it" '[ $code = 2 ] && has "needs Docker"'
   printf '[step.a]\nrun = "echo a > shared; sleep 1; cat shared"\n[step.b]\nrun = "echo b > shared; sleep 1; cat shared"\n[step.env]\nrun = "echo home=$HOME other=$OTHER- ci=$CI; pwd"\n' > "$P/ciforge.toml"
@@ -336,7 +334,7 @@ native)
   run slow; ok "timeout" '[ $code = 1 ] && has "stopped after 1s"'
   run left; ok "nothing a step started keeps running" '[ $code = 0 ] && ! pgrep -f "sleep 7[789]" >/dev/null'
   run bad; ok "a failure shows its log" '[ $code = 1 ] && has "| why"'
-  "$bin" -C "$P" left >/dev/null 2>&1; printf '[step.long]\nrun = "sleep 76"\n' > "$P/ciforge.toml"
+  printf '[step.long]\nrun = "sleep 76"\n' > "$P/ciforge.toml"
   "$bin" -C "$P" long >/dev/null 2>&1 & w=$!; for i in $(seq 40); do pgrep -f "sleep 76" >/dev/null && break; sleep 0.1; done
   pkill -INT -P $w bash; wait $w; ok "Ctrl-C stops the step" '! pgrep -f "sleep 76" >/dev/null'
   printf '[worker]\ntools = ["no-such-tool"]\n' > "$P/ciforge.toml"
@@ -392,28 +390,6 @@ prune)
   run --no-cache; run stop; run clean
   ok "clean after stop removes the volume" 'has "removed worker" && ! docker volume inspect "$name" >/dev/null 2>&1'
   CIFORGE_CACHE_DAYS=soon run; ok "a bad limit is an error" '[ $code = 2 ] && has CIFORGE_CACHE_DAYS'
-  ;;
-host)
-  if [ "$(uname)" != Linux ]; then
-    # no Linux machine here, so a volume plays one; the tools also have to exist on this Mac
-    export CIFORGE_HOST_ROOT=cf-e2e-host-$$
-    docker run --rm -v "$CIFORGE_HOST_ROOT:/r" node:22-slim sh -c 'cp -a /bin /lib* /usr /etc /home /r/; printf "#!/bin/sh\necho git version fake\n" > /r/usr/bin/git; chmod +x /r/usr/bin/git; mkdir -p /r/var /r/run'
-    export PATH=$PATH:/usr/local/bin:/usr/bin:/bin
-  fi
-  app '{"lint":"git --version","test":"test -f a.js","build":"mkdir -p dist && cp a.js dist/","start":"node dist/a.js"}'
-  run plan; ok "the default is this machine's tools" 'has "own tools"'
-  printf '[worker]\nimage = "node:22-slim"\n' > "$P/ciforge.toml"; run plan; ok "a named image wins" 'has "in node:22-slim"'
-  printf '[worker]\nimage = "host"\ntools = ["git"]\n' > "$P/ciforge.toml"
-  run -v; ok "steps use a tool from the machine" '[ $code = 0 ] && has "git version"'
-  out=$(docker run --rm "$img"); ok "the image works" 'has "hello nobody"'
-  run; ok "cached" 'has " 0 ran"'
-  printf '[worker]\nimage = "host"\n[step.lint]\nrun = "[ ! -e /h ] && [ ! -e /w ] && [ ! -e /host ] && ! touch $HOME/cf-e2e-was-here && ! touch /usr/cf-e2e && touch /tmp/x here && getent hosts registry.npmjs.org host.docker.internal && id -u && grep CapEff /proc/self/status"\npass_env = ["HOME"]\n' > "$P/ciforge.toml"
-  run -v lint; ok "steps can't change the machine or see the cache, and have DNS" '[ $code = 0 ] && has "0000000000000000" && has registry.npmjs.org'
-  ok "the project folder is untouched" '[ ! -e "$P/here" ] && [ ! -e "$P/dist" ]'
-  printf '[worker]\nimage = "host"\n[step.lint]\ntimeout = 2\npre_run = "export A=1; echo B=2 >> $CIFORGE_ENV"\nrun = "echo $A$B; sleep 30"\nalways = "echo after $CIFORGE_EXIT_CODE $B; id -u; touch /usr/cf-e2e || echo locked"\n' > "$P/ciforge.toml"
-  run lint; ok "always runs after a timeout, with the same limits" '[ $code = 1 ] && has "] 12" && has "after 124 2" && has "] locked" && ! has "] 0"'
-  printf '[worker]\nimage = "host"\ntools = ["no-such-tool"]\n' > "$P/ciforge.toml"
-  run; ok "a missing tool is named" '[ $code != 0 ] && has no-such-tool'
   ;;
 maven)
   # two modules, no framework: a library and an app whose manifest points at target/lib

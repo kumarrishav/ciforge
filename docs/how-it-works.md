@@ -9,7 +9,7 @@ project files + ciforge.toml
         │
      worker       one long-lived Linux container per project
    ┌────┼────┐
- lint test build  each in its own sandbox, in parallel
+ lint test build  each in its own copy, in parallel
    └────┼────┘
       image       new layers only, then `docker load`
 ```
@@ -29,30 +29,24 @@ be stale, and so can a Maven SNAPSHOT dependency.
 ## Scheduling
 
 Each step starts when everything it needs has passed and a job slot is free. The limit is one job per CPU, and at most one
-per GiB of Docker's memory. After a failure, running steps finish and nothing new starts.
+per GiB of memory. After a failure, running steps finish and nothing new starts.
 
-## Sandbox
+## Where steps run
 
-The worker is a container even when steps use the machine's own tools. In that case it builds each step a root folder from
-the machine's own folders, mounted read-only.
+By default, steps are ordinary processes of yours. Each gets a private copy of the project and `node_modules`. What a step
+wrote is found by looking for files that changed since it started. When it ends, everything it started is stopped. This
+keeps parallel steps apart, but it isn't a sandbox.
 
-It stays up between runs, so a step costs a process, not a container start. For each step, ciforge:
+If `[worker] image` names an image, steps run in a container of it. It stays up between runs, so a step costs a process,
+not a container start. For each step, ciforge:
 
 1. mounts an overlay at `/app`: source files, files kept by needed steps, then `node_modules`
 2. gives it a private `/tmp` and its own process and mount namespaces
 3. hides the cache and other steps' files
-4. drops to an ordinary user with no capabilities (yours with the machine's tools, otherwise 1000), and runs the command
+4. drops to an ordinary user with no capabilities, and runs the command
 
 Everything a step writes lands in the overlay's upper layer. That is how parallel steps stay apart, and how ciforge knows
 what a step produced. See [SECURITY.md](../SECURITY.md) for what this does not protect against.
-
-## On a Mac, or without Docker
-
-macOS has no overlays or namespaces, and on Linux Docker provides them. Without them, steps run as ordinary processes of yours. Each gets a private copy of the project
-and `node_modules`. A Mac's file system shares the data between copies, so making one is quick; most Linux disks can't. What a step wrote is found by
-looking for files that changed since it started. When it ends, everything it started is stopped.
-
-This keeps parallel steps apart, but it isn't a sandbox.
 
 ## Images
 

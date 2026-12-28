@@ -1,5 +1,5 @@
-/// Runs steps directly on this machine, with its own tools and no container. Used where the Linux
-/// sandbox in `worker.blood` isn't available: on macOS, and on Linux without Docker.
+/// Runs steps directly on this machine, with its own tools and no container. This is the default;
+/// `worker.blood` runs them when `[worker] image` names an image.
 ///
 /// Each step gets a private copy of its files, so parallel steps don't overwrite each other. It
 /// is not a sandbox: a step can do whatever the user can.

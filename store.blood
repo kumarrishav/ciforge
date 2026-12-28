@@ -103,7 +103,9 @@ set -e -o pipefail
 export COPYFILE_DISABLE=1
 z="gzip -n -1"; if command -v pigz > /dev/null; then z="pigz -n -1"; fi
 t=$2/pack-$$.tmp; trap 'rm -f "$t"' EXIT
-tar -C "$1" --exclude ./.locks -cf - . | $z > "$t"
+# without the folder itself: steps that start now mark it as used, and GNU tar would give up with
+# "file changed as we read it"
+(cd "$1"; find . -mindepth 1 -maxdepth 1 ! -name .locks -print0) | tar -C "$1" --null -T - -cf - | $z > "$t"
 h=$(sum < "$t"); n=$(wc -c < "$t")
 [ -z "$3" ] || chown "$3" "$t"
 mv -f "$t" "$2/$h"; echo "$h" $n
@@ -117,7 +119,7 @@ mkdir -p "${2%/*}"
 t=$(mktemp -d "$2.XXXXXX"); trap 'rm -rf "$t"' EXIT
 tar -xzf "$1" -C "$t"
 if [ -n "$3" ]; then
-  u=1000; if [ -d /h ] && [ "${3%%:*}" != 0 ]; then u=${3%%:*}; fi
+  u=1000
   chown -R "$u:$u" "$t"
 fi
 chmod 755 "$t"; mv "$t" "$2"
