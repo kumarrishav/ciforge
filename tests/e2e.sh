@@ -16,7 +16,7 @@ cleanup() {
   "$bin" clean -C "$P" >/dev/null 2>&1
   [ "$g" = push ] && docker rm -f cf-e2e-registry >/dev/null 2>&1
   [ -z "${CIFORGE_HOST_ROOT:-}" ] || docker volume rm "$CIFORGE_HOST_ROOT" >/dev/null 2>&1
-  docker images -q "$img" "localhost:38555/$img" 2>/dev/null | sort -u | xargs -r docker rmi -f >/dev/null 2>&1
+  docker images --format '{{.Repository}}:{{.Tag}}' | grep -E "^(localhost:38555/)?$img:" | xargs -r docker rmi >/dev/null 2>&1
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -98,6 +98,32 @@ E
   ok "variables from cached steps still arrive" "has 'mid          cached' && has \"again-1.2 it's \\\$HOME-mid-\""
   printf '[step.lint]\nrun = "echo oops >> $CIFORGE_ENV"\n' > "$P/ciforge.toml"
   run lint; ok "a bad line fails the step" '[ $code = 1 ] && has "KEY=value"'
+  cat > "$P/ciforge.toml" <<'E'
+[step.check]
+run = "echo RUN_E2E=$WANT >> $CIFORGE_ENV"
+pass_env = ["WANT"]
+[step.e2e]
+run = "echo e2e-ran"
+needs = ["check"]
+if = "env.RUN_E2E == 'true'"
+[step.after]
+run = "echo after-$RUN_E2E-"
+needs = ["e2e"]
+[step.deploy]
+run = "echo deploying"
+if = "branch == 'main'"
+E
+  WANT=true run -v e2e; ok "if reads a variable from an earlier step" '[ $code = 0 ] && has e2e-ran'
+  WANT=no run -v after; ok "a false if skips the step, and says why; steps after it still run" "[ \$code = 0 ] && has \"skipped: env.RUN_E2E == 'true' is false\" && ! has e2e-ran && has after--"
+  WANT=no run e2e after; ok "a skipped step stays skipped without running anything" 'has " 0 ran" && has "1 skipped"'
+  git -C "$P" init -q -b main; run -v deploy; ok "if knows the branch" 'has deploying'
+  git -C "$P" checkout -q -b dev; run deploy; ok "another branch" '[ $code = 0 ] && has "skipped: branch" && has "0 ran"'
+  git -C "$P" checkout -q -b main; run deploy; ok "back on the first branch, the result is still cached" 'has "deploy       cached"'
+  GITHUB_REF_TYPE=branch GITHUB_REF_NAME=7/merge GITHUB_HEAD_REF=main run deploy; ok "a pull request isn't main" 'has "skipped: branch"'
+  printf '[step.build]\nif = "tag"\n' > "$P/ciforge.toml"; run --push; ok "no build, no image, no push" '[ $code = 0 ] && has "needs files from build" && ! has "push  "'
+  printf '[image]\nif = "branch == '"'x'"'"\n' > "$P/ciforge.toml"; run; ok "the image can have an if" '[ $code = 0 ] && has "✓ build" && ! has prod-deps && has "image        skipped"'
+  printf '[step.lint]\nif = "branch = main"\n' > "$P/ciforge.toml"; run; ok "a bad if is explained" '[ $code = 2 ] && has "step.lint.if"'
+  rm -rf "$P/.git"
   printf '[step.lint]\nrun = "getent hosts host.docker.internal"\n' > "$P/ciforge.toml"
   run lint; ok "steps can find the host machine" '[ $code = 0 ]'
   run clean; root=$(cd "$P" && pwd -P)
@@ -171,6 +197,9 @@ native)
     out=$(PATH=$real "$bin" -C "$m" verify 2>&1); code=$?; ok "Maven builds and its jar is found" '[ $code = 0 ] && has "✓ verify"'
     b=$(ls "$CIFORGE_CACHE"/blobs/* | while read -r f; do tar tzf "$f"; done); ok "the jar is kept for the image" 'grep -q "app/app.jar" <<<"$b"'
   else echo "note native: no Maven on this Mac, not tested"; fi
+  w=$T/mw; mkdir "$w"; echo '<project><modelVersion>4.0.0</modelVersion><groupId>x</groupId><artifactId>cf-mw</artifactId><version>1</version></project>' > "$w/pom.xml"
+  printf '#!/bin/sh\necho wrapper "$@"\n' > "$w/mvnw"; chmod +x "$w/mvnw"; printf '[image]\nenabled = false\n[step.verify]\nrun = "./mvnw -B verify"\n' > "$w/ciforge.toml"
+  out=$("$bin" -C "$w" -v 2>&1); code=$?; ok "a Maven wrapper works without mvn" '[ $code = 0 ] && has "wrapper -B verify"'
   run clean; ok "clean works without Docker" '[ $code = 0 ] && [ ! -d "$CIFORGE_CACHE/native" ]'
   PATH=$real
   if docker info >/dev/null 2>&1; then

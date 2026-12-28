@@ -19,6 +19,11 @@ pub struct Step {
     pub env: Vec<str> = []
     pub pass_env: Vec<str> = []
     pub timeout: u64 = 600
+    /// `if`, when the answer depends on steps that haven't run yet.
+    pub cond: str = ""
+    pub values: ciforge.cond.Values = ciforge.cond.Values {}
+    /// Why this step is skipped, when that's already known.
+    pub skip: str = ""
 }
 
 pub struct Plan {
@@ -35,6 +40,29 @@ pub struct Ids { pub worker: str, pub base: str, pub linux: str = "" }
 pub fn Plan.index(p: Plan, name: str) -> Option<u64> {
     for i in 0..p.steps.len() { if p.steps[i].name == name { return .Some(i) } }
     .None
+}
+
+/// An image without files it was meant to have would be broken.
+pub fn lacks(step: str) -> str { "it needs files from $step" }
+
+pub fn is_false(cond: str) -> str { "$cond is false" }
+
+/// Whether the image is skipped whatever the steps do.
+pub fn image_off(c: ciforge.config.Config) -> bool fails { ciforge.Error } {
+    !c.image.cond.is_empty() && ciforge.cond.early(c.image.cond, ciforge.cond.Values.of(c.known, c.env, c.pass_env), false)? == .Some(false)
+}
+
+/// Decides an `if` now if possible. What it can't decide goes into the key, with every value the
+/// answer depends on; what earlier steps write is already covered by their keys.
+priv fn judge(mut k: ciforge.Key, cond: str, v: ciforge.cond.Values, alone: bool) -> (str, str) fails { ciforge.Error } {
+    if cond.is_empty() { return ("", "") }
+    let now = ciforge.cond.early(cond, v, alone)?
+    if now == .Some(true) { return ("", "") }
+    if now == .Some(false) { k.add("skipped"); return ("", is_false(cond)) }
+    k.add("if")
+    k.add(cond)
+    for n in ciforge.cond.names(cond) { k.add(ciforge.cond.look_up(v.fixed, n) ?? "\0"); k.add(ciforge.cond.look_up(v.shell, n) ?? "\0") }
+    (cond.clone(), "")
 }
 
 priv fn everything(p: ciforge.project.Project, ignored: bool) -> Vec<u64> {
@@ -184,9 +212,11 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
             k.add_all(outputs)
             env_facts(mut k, s.env, s.pass_env)
             for n in needs { k.add(plan.steps[n].key) }
+            let values = ciforge.cond.Values.of(c.known, s.env, s.pass_env)
+            let (cond, skip) = judge(mut k, s.cond, values, needs.len() == first.len())?
             plan.steps.push(Step {
                 name: s.name.clone(), kind: .Script, cmd, key: k.done(), needs, files, tree, collect, outputs,
-                env: s.env.clone(), pass_env: s.pass_env.clone(), timeout: s.timeout,
+                env: s.env.clone(), pass_env: s.pass_env.clone(), timeout: s.timeout, cond, values, skip,
             })
             placed[ci] = true
             left -= 1
@@ -247,7 +277,10 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
     k.add_all(c.image.env)
     k.add(c.image.user)
     for n in image_needs { k.add(plan.steps[n].key) }
-    plan.steps.push(Step { name: "image", kind: .Image, cmd, key: k.done(), needs: image_needs, files, tree })
+    let values = ciforge.cond.Values.of(c.known, c.env, c.pass_env)
+    let (cond, skip) = judge(mut k, c.image.cond, values, false)?
+    for n in image_needs { if skip.is_empty() && !plan.steps[n].skip.is_empty() && plan.steps[n].collect != "none" { skip = lacks(plan.steps[n].name) } }
+    plan.steps.push(Step { name: "image", kind: .Image, cmd, key: k.done(), needs: image_needs, files, tree, cond, values, skip })
     plan
 }
 
@@ -316,5 +349,28 @@ test "circles are refused" {
         let c = ciforge.config.parse("[step.a]\nrun = \"x\"\nneeds = [\"b\"]\n[step.b]\nrun = \"x\"\nneeds = [\"a\"]\n")?
         let msg = try { let _ = make(p, c, Ids { worker: "w", base: "b" })?; "" } catch { ciforge.Error { what } => what }
         assert msg.contains("circle")
+    }
+}
+
+test "if in a plan" {
+    let p = demo([("lint", "eslint"), ("build", "tsc"), ("start", "node dist/a.js")])
+    let ids = Ids { worker: "w", base: "b" }
+    let plan_for = "[step.lint]\nif = \"branch == 'main'\"\n"
+    let on = ciforge.config.parse(plan_for)?
+    on.known = ["branch=main"]
+    let off = ciforge.config.parse(plan_for)?
+    off.known = ["branch=dev"]
+    let none = ciforge.config.parse("[step.lint]\n")?
+    provide { std.sys.SystemEnv } {
+        let a = make(p, on, ids)?
+        let b = make(p, off, ids)?
+        let n = make(p, none, ids)?
+        let i = a.index("lint") ?? 99
+        assert a.steps[i].skip.is_empty() && !b.steps[i].skip.is_empty()
+        // a true `if` changes nothing, so moving between branches keeps results
+        assert a.steps[i].key == n.steps[i].key && a.steps[i].key != b.steps[i].key
+        let c = ciforge.config.parse("[step.build]\nif = \"tag\"\n")?
+        let d = make(p, c, ids)?
+        assert d.steps[d.index("image") ?? 99].skip == lacks("build")
     }
 }

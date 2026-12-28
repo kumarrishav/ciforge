@@ -12,10 +12,13 @@ pub struct StepCfg {
     pub pass_env: Vec<str> = []
     pub timeout: u64 = 600
     pub enabled: bool = true
+    /// `if`; empty means always.
+    pub cond: str = ""
 }
 
 pub struct ImageCfg {
     pub enabled: bool = true
+    pub cond: str = ""
     pub name: str = ""
     /// Empty: chosen from the project type.
     pub base: str = ""
@@ -39,6 +42,8 @@ pub struct Config {
     /// them into the steps' own settings.
     pub env: Vec<str> = []
     pub pass_env: Vec<str> = []
+    /// Values for `if`: `branch=main`, `env.NAME=value`. Only names that are used.
+    pub known: Vec<str> = []
     pub goals: Vec<str> = ["verify"]
     /// 0 = read it from pom.xml.
     pub java: u64 = 0
@@ -146,9 +151,15 @@ priv fn step(name: str, v: toml.Value) -> StepCfg fails { ciforge.Error } {
         else if k == "pass_env" { s.pass_env = texts(val, p)? }
         else if k == "timeout" { s.timeout = count(val, p)? }
         else if k == "enabled" && name != "install" { s.enabled = boolean(val, p)? }
+        else if k == "if" && name != "install" { s.cond = condition(val, p)? }
         else { fail bad("unknown setting `$p`") }
     }
     s
+}
+
+priv fn condition(v: toml.Value, at: str) -> str fails { ciforge.Error } {
+    let t = text(v, at)?
+    try { let _ = ciforge.cond.test_if(t, [])?; t } catch { ciforge.Error { what } => fail bad("`$at`: $what") }
 }
 
 priv fn image(v: toml.Value) -> ImageCfg fails { ciforge.Error } {
@@ -157,6 +168,7 @@ priv fn image(v: toml.Value) -> ImageCfg fails { ciforge.Error } {
         let (k, val) = e
         let p = "image.$k"
         if k == "enabled" { c.enabled = boolean(val, p)? }
+        else if k == "if" { c.cond = condition(val, p)? }
         else if k == "name" { c.name = text(val, p)? }
         else if k == "base" { c.base = text(val, p)? }
         else if k == "builder" { c.builder = text(val, p)? }

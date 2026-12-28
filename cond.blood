@@ -1,0 +1,176 @@
+/// The small language of `if`: comparisons of names and quoted text, joined with `&&`, `||`, `!`
+/// and parentheses. Names are `branch`, `tag`, `os` and `env.NAME`.
+namespace ciforge.cond
+
+priv struct Reader { toks: Vec<str>, at: u64 = 0, vals: Vec<str> }
+
+priv fn wrong(what: str) -> ciforge.Error { ciforge.Error { what: what.clone() } }
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' }
+
+/// Quoted text comes out with a leading `'`.
+priv fn tokens(text: str) -> Vec<str> fails { ciforge.Error } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1; continue }
+        if c == '\'' || c == '"' {
+            let end = i + 1
+            while end < text.len() && text.byte(end) != c { end += 1 }
+            if end >= text.len() { fail wrong("a quote isn't closed") }
+            out.push("'${text[i + 1..end]}")
+            i = end + 1
+            continue
+        }
+        if i + 1 < text.len() {
+            let two = c == text.byte(i + 1) && (c == '=' || c == '&' || c == '|')
+            if two || (c == '!' && text.byte(i + 1) == '=') { out.push(text[i..i + 2].clone()); i += 2; continue }
+        }
+        if c == '!' || c == '(' || c == ')' { out.push(text[i..i + 1].clone()); i += 1; continue }
+        if !is_word(c) { fail wrong("only names, quoted text, ==, !=, &&, ||, ! and parentheses work here") }
+        let end = i
+        while end < text.len() && is_word(text.byte(end)) { end += 1 }
+        out.push(text[i..end].clone())
+        i = end
+    }
+    out
+}
+
+priv fn Reader.next_is(r: Reader, t: str) -> bool { r.at < r.toks.len() && r.toks[r.at] == t }
+
+/// Empty, `false` and `0` count as no.
+priv fn yes(v: str) -> bool { !v.is_empty() && v != "false" && v != "0" }
+
+priv fn as_text(b: bool) -> str { if b { "true" } else { "" } }
+
+priv fn is_name(t: str) -> bool { t == "branch" || t == "tag" || t == "os" || (t.starts_with("env.") && t.len() > 4) }
+
+priv fn Reader.value(mut r: Reader) -> str fails { ciforge.Error } {
+    if r.at >= r.toks.len() { fail wrong("something is missing at the end") }
+    let t = r.toks[r.at].clone()
+    r.at += 1
+    if t.starts_with("'") { return t[1..t.len()].clone() }
+    if t == "true" || t == "false" { return t }
+    if t == "(" {
+        let v = r.either()?
+        if !r.next_is(")") { fail wrong("a parenthesis isn't closed") }
+        r.at += 1
+        return v
+    }
+    if !is_name(t) { fail wrong("`$t` isn't known; use branch, tag, os or env.NAME, and put text in quotes") }
+    look_up(r.vals, t) ?? ""
+}
+
+priv fn Reader.compare(mut r: Reader) -> str fails { ciforge.Error } {
+    if r.next_is("!") {
+        r.at += 1
+        let v = r.compare()?
+        return as_text(!yes(v))
+    }
+    let a = r.value()?
+    let same = r.next_is("==")
+    if !same && !r.next_is("!=") { return a }
+    r.at += 1
+    let b = r.value()?
+    as_text((a == b) == same)
+}
+
+priv fn Reader.both(mut r: Reader) -> str fails { ciforge.Error } {
+    let v = r.compare()?
+    while r.next_is("&&") {
+        r.at += 1
+        let b = r.compare()?
+        v = as_text(yes(v) && yes(b))
+    }
+    v
+}
+
+priv fn Reader.either(mut r: Reader) -> str fails { ciforge.Error } {
+    let v = r.both()?
+    while r.next_is("||") {
+        r.at += 1
+        let b = r.both()?
+        v = as_text(yes(v) || yes(b))
+    }
+    v
+}
+
+pub fn look_up(vals: Vec<str>, name: str) -> Option<str> {
+    for v in vals {
+        let cut = v.find("=") ?? continue
+        if v[0..cut] == name { return .Some(v[cut + 1..v.len()].clone()) }
+    }
+    .None
+}
+
+/// `vals` holds `name=value`; the first one wins, and a missing name is empty.
+pub fn test_if(text: str, vals: Vec<str>) -> bool fails { ciforge.Error } {
+    let r = Reader { toks: tokens(text)?, vals: vals.clone() }
+    let v = r.either()?
+    if r.at < r.toks.len() { fail wrong("`${r.toks[r.at]}` is unexpected") }
+    yes(v)
+}
+
+/// The names used in `text`, such as `branch` and `env.CI`.
+pub fn names(text: str) -> Vec<str> {
+    let toks = try { tokens(text)? } catch { ciforge.Error { .. } => return [] }
+    let out: Vec<str> = []
+    for t in toks { if is_name(t) && !out.contains(t) { out.push(t.clone()) } }
+    out
+}
+
+/// Where the names of one `if` get their values. Variables of earlier steps go between the two.
+pub struct Values { pub fixed: Vec<str> = [], pub shell: Vec<str> = [] }
+
+/// `known` holds `branch`, `tag`, `os`, and `env.NAME` from the shell.
+pub fn Values.of(known: Vec<str>, env: Vec<str>, pass_env: Vec<str>) -> Values {
+    let v = Values {}
+    for k in known {
+        if !k.starts_with("env.") { v.fixed.push(k.clone()); continue }
+        let name = k[4..(k.find("=") ?? k.len())].clone()
+        if pass_env.contains(name) { v.fixed.push(k.clone()) } else { v.shell.push(k.clone()) }
+    }
+    for e in env { v.fixed.push("env.$e") }
+    v
+}
+
+/// The answer, if it can be known before anything runs. `alone` means no earlier step could set
+/// a variable.
+pub fn early(text: str, v: Values, alone: bool) -> Option<bool> fails { ciforge.Error } {
+    if !alone { for n in names(text) { if n.starts_with("env.") && look_up(v.fixed, n).is_none() { return .None } } }
+    .Some(later(text, v, [])?)
+}
+
+/// The answer once the steps before it are done; `vars` is what they wrote to `$CIFORGE_ENV`.
+pub fn later(text: str, v: Values, vars: Vec<str>) -> bool fails { ciforge.Error } {
+    let vals = v.fixed.clone()
+    for x in vars { vals.push("env.$x") }
+    for x in v.shell { vals.push(x.clone()) }
+    test_if(text, vals)?
+}
+
+test "if" {
+    let v: Vec<str> = ["branch=main", "tag=", "os=linux", "env.A=1", "env.OFF=false", "env.EQ=a=b"]
+    for t in ["branch == 'main'", "branch=='main'&&os!='mac'", "env.A", "!env.OFF", "!env.NONE", "env.NONE == ''",
+        "tag != '' || branch == \"main\"", "!(branch == 'x' || tag)", "env.EQ == 'a=b'", "env.OFF == false",
+        // && binds tighter than ||
+        "true || true && false"] {
+        assert test_if(t, v)?
+    }
+    for f in ["branch == 'dev'", "env.OFF", "tag", "env.A && env.NONE", "(true || true) && false"] { assert !test_if(f, v)? }
+    for bad in ["", "branch = 'main'", "branch == main", "branch == 'main", "(branch", "branch ==", "foo", "branch tag", "env.", "a; b"] {
+        assert try { let _ = test_if(bad, v)?; false } catch { ciforge.Error { .. } => true }
+    }
+}
+
+test "where if values come from" {
+    let known: Vec<str> = ["branch=main", "env.X=shell", "env.P=passed"]
+    let v = Values.of(known, ["T=toml"], ["P"])
+    // an earlier step may still set X
+    assert early("env.X == 'shell'", v, false)?.is_none()
+    assert early("env.X == 'shell'", v, true)? == .Some(true)
+    assert early("branch == 'main' && env.T == 'toml' && env.P == 'passed'", v, false)? == .Some(true)
+    assert later("env.X == 'step' && env.T == 'toml'", v, ["X=step", "T=step"])?
+    assert later("env.X == 'shell'", v, [])?
+}

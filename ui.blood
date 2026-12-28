@@ -90,7 +90,7 @@ pub fn Look.row(l: Look, r: Row, now: u64, frame: u64) -> str {
         .Waiting => "waiting",
         .Running => ciforge.show_ms((now - std.num.min(now, r.since)) / 100 * 100),
         .Cached => "cached",
-        .Skipped => "skipped",
+        .Skipped => if r.note.is_empty() { "skipped" } else { "skipped: ${r.note}" },
         _ => r.note.clone(),
     }
     let name = ciforge.pad(r.name, 12)

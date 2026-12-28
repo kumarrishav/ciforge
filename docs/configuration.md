@@ -59,6 +59,92 @@ Changes a standard step, or adds a new one.
 | `pass_env` | none | Variables to take from your shell: names, patterns like `"APP_*"`, or `"*"`. See below |
 | `timeout` | 600 | Seconds |
 | `enabled` | `true` | `false` removes the step |
+| `if` | always | Run only when this is true, such as `"branch == 'main'"`. [See below](#conditions) |
+
+### Conditions
+
+```toml
+[step.deploy-docs]
+run = "npm run docs:deploy"
+if = "branch == 'main' && env.DEPLOY != 'no'"
+
+[image]
+if = "branch == 'main' || tag"
+```
+
+| Name | Value |
+|---|---|
+| `branch` | The Git branch. In a GitHub pull request it is like `12/merge`, so it never equals `main` |
+| `tag` | The Git tag being built, or empty |
+| `os` | `linux` or `mac`: the machine ciforge runs on |
+| `env.NAME` | From `ciforge.toml`, else from an earlier step's `$CIFORGE_ENV`, else from your shell |
+
+Use `==`, `!=`, `&&`, `||`, `!` and parentheses, and put text in quotes. A name alone is true unless it is empty, `false`
+or `0`. A variable that isn't set is empty. `pass_env` isn't needed for `if`, only for the command.
+
+- `if` is checked after the steps in `needs`, so it can use what they wrote.
+- Steps that need a skipped step still run, but get no files or variables from it.
+- The image is skipped when a step that keeps files for it was skipped. To make it anyway, leave that step out of
+  `[image] needs`.
+
+**Common conditions**
+
+| `if` | Runs |
+|---|---|
+| `"branch == 'main'"` | Only on `main` |
+| `"branch != 'main'"` | Everywhere except `main` |
+| `"branch == 'main' \|\| branch == 'dev'"` | On either branch |
+| `"tag"` | Only when building a tag |
+| `"env.CI"` | Only in CI |
+| `"!env.CI"` | Only on your own machine |
+| `"os == 'linux'"` | Only on Linux |
+| `"(branch == 'main' \|\| tag) && env.DEPLOY != 'no'"` | On `main` or a tag, unless `DEPLOY=no` is set |
+
+`&&` is worked out before `||`, so use parentheses when you mix them.
+
+**Where `branch` and `tag` come from.** ciforge sets them; they aren't environment variables, and only work in `if`.
+
+| Where it runs | Source |
+|---|---|
+| GitHub Actions | `GITHUB_REF_NAME` |
+| GitLab CI | `CI_COMMIT_BRANCH` and `CI_COMMIT_TAG` |
+| Anywhere else | Git, in the project folder |
+
+Some CI systems check out a commit instead of a branch, which leaves `branch` empty. Use their own variable there. On
+Jenkins, for example:
+
+```toml
+[step.deploy-docs]
+run = "npm run docs:deploy"
+if = "env.BRANCH_NAME == 'main'"
+```
+
+A command that needs the branch gets it from the CI system too:
+
+```toml
+[step.deploy-docs]
+run = "echo deploying from $GITHUB_REF_NAME && npm run docs:deploy"
+if = "branch == 'main'"
+pass_env = ["GITHUB_REF_NAME"]
+```
+
+**Not supported:** patterns such as `release/*`, greater or less than, and running a step because another one failed. For
+the first two, let a step decide and hand on the answer:
+
+```toml
+[step.check]
+run = '''
+case "$GITHUB_REF_NAME" in
+  release/*) echo "IS_RELEASE=true" >> $CIFORGE_ENV ;;
+esac
+'''
+pass_env = ["GITHUB_REF_NAME"]
+
+[step.publish]
+run = "npm run release"
+needs = ["check"]
+if = "env.IS_RELEASE"
+```
 
 ### Variables from your shell
 

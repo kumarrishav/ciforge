@@ -112,7 +112,13 @@ cat /etc/os-release 2>/dev/null || uname -srm
 
 priv fn machine_facts(c: ciforge.config.Config, pm: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
     let cmd: Vec<str> = ["sh", "-c", "$TOOL_FACTS", "tools"]
-    if pm == "maven" { cmd.push("java"); cmd.push("mvn") } else { cmd.push("node"); cmd.push("$pm") }
+    if pm == "maven" {
+        cmd.push("java")
+        // a project with its own Maven wrapper doesn't need `mvn`
+        let own = false
+        for s in c.steps { if s.name == "verify" && s.run is .Some(r) { own = !r.contains("mvn ") } }
+        if !own { cmd.push("mvn") }
+    } else { cmd.push("node"); cmd.push("$pm") }
     for t in c.tools { cmd.push(t.clone()) }
     let r = run(cmd, "")?
     if !succeeded(r) {
@@ -120,6 +126,33 @@ priv fn machine_facts(c: ciforge.config.Config, pm: str) -> str needs { std.sys.
         fail Error { what: "`${lines[lines.len() - 1]}` isn't installed on this machine, or isn't in PATH. Install it, or run steps in a container with `[worker] image = \"${c.worker_image}\"`" }
     }
     r.stdout.clone()
+}
+
+/// The values `if` may use, for the names that the project uses.
+priv fn known_values(c: ciforge.config.Config, root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let names = ciforge.cond.names(c.image.cond)
+    for s in c.steps { for n in ciforge.cond.names(s.cond) { if !names.contains(n) { names.push(n.clone()) } } }
+    let out: Vec<str> = []
+    for n in names {
+        if n == "os" { out.push("os=${if exists("/proc/version") { "linux" } else { "mac" }}") }
+        else if n == "branch" || n == "tag" { out.push("$n=${git_name(root, n == "tag")?}") }
+        else if std.sys.Env.var(n[4..n.len()].clone()) is .Some(v) { out.push("$n=$v") }
+    }
+    out
+}
+
+/// The branch or tag being built. In a GitHub pull request the branch is like `12/merge`, never
+/// the name its author chose, so a fork can't pass for `main`.
+priv fn git_name(root: str, tag: bool) -> str needs { std.sys.Env, std.sys.Process } fails { Error } {
+    if std.sys.Env.var("GITHUB_REF_TYPE") is .Some(kind) {
+        return if (kind == "tag") == tag { std.sys.Env.var("GITHUB_REF_NAME") ?? "" } else { "" }
+    }
+    if std.sys.Env.var("GITLAB_CI").is_some() {
+        return std.sys.Env.var(if tag { "CI_COMMIT_TAG" } else { "CI_COMMIT_BRANCH" }) ?? ""
+    }
+    let cmd: Vec<str> = if tag { ["git", "describe", "--tags", "--exact-match"] } else { ["git", "symbolic-ref", "--short", "-q", "HEAD"] }
+    let o = run(cmd, root)?
+    if succeeded(o) { o.stdout.trim().clone() } else { "" }
 }
 
 priv fn private_dir(path: str) needs { std.sys.Fs } fails { Error } {
@@ -177,6 +210,8 @@ priv fn show_plan(plan: ciforge.plan.Plan, c: ciforge.config.Config, tags: Vec<s
         for n in s.needs { after.push(plan.steps[n].name.clone()) }
         out.push("  ${pad(s.name, 12)} ${s.cmd}\n")
         if !after.is_empty() { out.push("  ${pad("", 12)}   after ${std.text.join(after, ", ")}\n") }
+        if !s.skip.is_empty() { out.push("  ${pad("", 12)}   skipped: ${s.skip}\n") }
+        if !s.cond.is_empty() { out.push("  ${pad("", 12)}   only if ${s.cond}\n") }
         if !s.pass_env.is_empty() { out.push("  ${pad("", 12)}   takes from your shell: ${std.text.join(s.pass_env, ", ")}\n") }
         if s.collect == "prod" && c.host { out.push("  ${pad("", 12)}   in ${c.worker_image}, because the image needs Linux packages\n") }
         if s.collect == "all" { out.push("  ${pad("", 12)}   keeps every file it writes\n") }
@@ -220,9 +255,11 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     // an [install] table means nothing to Maven
     if p.pm == "maven" { c.install.pass_env = [] }
     for w in ciforge.env.expand(mut c) { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} $w") }
+    c.known = known_values(c, root)?
+    let image_off = ciforge.plan.image_off(c)?
     let tags = image_tags(c, p, o)
     let start = if c.image.cmd.is_empty() { ciforge.plan.start_cmd(p) } else { c.image.cmd.clone() }
-    let makes_image = c.image.enabled && (o.cmd == "plan" || o.steps.is_empty() || o.steps.contains("image"))
+    let makes_image = c.image.enabled && !image_off && (o.cmd == "plan" || o.steps.is_empty() || o.steps.contains("image"))
     if makes_image && c.image.builder == "native" && start.is_empty() {
         fail Error { what: "don't know how to start the app: add a `start` script to package.json, set `cmd` in [image], or turn the image off with `[image] enabled = false`" }
     }
@@ -234,7 +271,7 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     let direct = c.host && !exists("/proc/version") && machine_root() == "/"
     let native = c.image.enabled && c.image.builder == "native"
     // steps that run directly on this machine don't need Docker; the image does
-    let docker = !direct || (c.image.enabled && (o.steps.is_empty() || o.steps.contains("image") || o.steps.contains("prod-deps")))
+    let docker = !direct || (c.image.enabled && !image_off && (o.steps.is_empty() || o.steps.contains("image") || o.steps.contains("prod-deps")))
 
     // the only questions a fully cached run has to ask Docker, asked together
     let names: Vec<str> = ["${c.worker_image}", "${c.image.base}", "${tags[0]}"]
@@ -258,8 +295,11 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     for s in o.steps {
         if plan.index(s) is .Some(i) { asked[i] = true } else { fail Error { what: "no step called `$s`; see `ciforge plan`" } }
     }
+    // nothing else uses these
+    if plan.index("image") is .Some(i) { if !plan.steps[i].skip.is_empty() && o.steps.is_empty() { if plan.index("prod-deps") is .Some(d) { asked[d] = false } } }
     let hits: Vec<Option<ciforge.engine.Entry>> = []
     for s in plan.steps {
+        if !s.skip.is_empty() { hits.push(.Some(ciforge.engine.Entry { skipped: s.skip.clone() })); continue }
         let e: Option<ciforge.engine.Entry> = if o.no_cache || s.kind == ciforge.plan.Kind.Install { .None } else { ciforge.engine.load_entry(cache, s.key) }
         if s.kind == ciforge.plan.Kind.Image {
             let same = false
@@ -332,7 +372,7 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     }
     let img = plan.index("image")
     let built = false
-    if img is .Some(i) { built = wanted[i] }
+    if img is .Some(i) { built = wanted[i] && !r.skipped.contains("image") }
     if o.push && built {
         for t in tags {
             let done = run(["docker", "push", "-q", "$t"], "")?
@@ -341,7 +381,7 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
         }
     }
     let total = now_ms() - t0
-    std.sys.Stdio.write_out("\n${look.paint(.Green, "✓ passed")} in ${show_ms(total)}: ${r.ran} ran, ${r.cached} cached") ?? ()
+    std.sys.Stdio.write_out("\n${look.paint(.Green, "✓ passed")} in ${show_ms(total)}: ${r.ran} ran, ${r.cached} cached${if r.skipped.is_empty() { "" } else { ", ${r.skipped.len()} skipped" }}") ?? ()
     if o.verbose { std.sys.Stdio.write_out(" (setup ${show_ms(t1 - t0)}, longest chain ${show_ms(r.critical_ms)}, jobs ${ctx.worker.jobs})") ?? () }
     if built { std.sys.Stdio.write_out("\n  image ${look.paint(.Bold, std.text.join(tags, ", "))}") ?? () }
     std.sys.Stdio.write_out("\n") ?? ()

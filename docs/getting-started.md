@@ -59,6 +59,45 @@ run = "mvn -B checkstyle:check"
 
 All of these go in `ciforge.toml`. Run `ciforge plan` afterwards to see the exact commands.
 
+### Change the command a step runs
+
+The default commands are in the tables above, and `ciforge plan` prints the ones your project gets. Set `run` to replace one:
+
+```toml
+[install]
+run = "npm ci --legacy-peer-deps"
+
+[step.lint]
+run = "npx biome check ."
+
+[step.test]
+run = "npx vitest run --coverage"
+
+[step.build]
+run = "npx tsc -p tsconfig.build.json"
+```
+
+For Maven, change the goals, or replace the whole command:
+
+```toml
+[maven]
+goals = ["verify", "-Pci", "-DskipITs"]
+```
+
+```toml
+[step.verify]
+run = "./mvnw -B verify"
+```
+
+| To | Write |
+|---|---|
+| Add a step | `[step.NAME]` with a `run` |
+| Remove a step | `[step.lint]` with `enabled = false` |
+| Run other `package.json` scripts | `[node]` with `scripts = ["lint", "typecheck", "test", "build"]` |
+| Replace how the image is made | `[image]` with a `run`: see [below](#use-your-own-docker-tooling) |
+
+`prod-deps` always uses its own command. To avoid it, make the image with your own `Dockerfile` or command.
+
 ### Use curl, git or another tool in a step
 
 Steps can run anything installed on your machine. There's nothing to set up.
@@ -115,6 +154,28 @@ run = "echo VERSION=$(date +%Y.%m.%d) >> $CIFORGE_ENV"
 run = "echo building $VERSION && npm run build"
 needs = ["version"]
 ```
+
+### Run a step only sometimes
+
+```toml
+[step.deploy-docs]
+run = "npm run docs:deploy"
+if = "branch == 'main'"
+```
+
+An earlier step can decide too:
+
+```toml
+[step.check]
+run = "grep -q '^e2e: on' settings.yml && echo RUN_E2E=true >> $CIFORGE_ENV || true"
+
+[step.e2e]
+run = "npx playwright test"
+needs = ["check"]
+if = "env.RUN_E2E == 'true'"
+```
+
+[All names and rules](configuration.md#conditions)
 
 ### Set variables for every step
 

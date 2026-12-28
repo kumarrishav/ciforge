@@ -12,6 +12,8 @@ pub struct Entry {
     pub vars: Vec<str> = []
     /// A kept program that can't run in a Linux image.
     pub foreign: str = ""
+    /// Why the step was skipped; empty if it ran.
+    pub skipped: str = ""
 }
 
 pub struct Context {
@@ -44,6 +46,8 @@ pub struct Report {
     /// Longest chain of steps that had to run one after another.
     pub critical_ms: u64 = 0
     pub failures: Vec<Failure> = []
+    /// Steps whose `if` was false.
+    pub skipped: Vec<str> = []
 }
 
 pub struct Failure { pub name: str, pub cmd: str, pub log: str, pub path: str }
@@ -203,6 +207,28 @@ priv fn perform(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan,
 }
 
 /// `hits[i]` is the cached result of step i, if any.
+priv fn save(c: Context, key: str, e: Entry) needs { std.sys.Fs, std.sys.Stdio } {
+    try { ciforge.write_atomic("${c.cache}/steps/$key", c.run_tag, std.bytes.of_str(std.json.encode<Entry>(e)))? } catch {
+        ciforge.Error { what } => std.sys.Stdio.eprintln("ciforge: $what")
+    }
+}
+
+/// Why a step that is ready to start shouldn't, or empty.
+priv fn skip_now(plan: ciforge.plan.Plan, i: u64, entries: Vec<Option<Entry>>, have: Vec<Entry>) -> str {
+    let s = plan.steps[i]
+    if s.kind == .Image {
+        for d in s.needs {
+            if entries[d] is .Some(e) { if !e.skipped.is_empty() && plan.steps[d].collect != "none" { return ciforge.plan.lacks(plan.steps[d].name) } }
+        }
+    }
+    if s.cond.is_empty() { return "" }
+    let vars: Vec<str> = []
+    for e in have { vars = ciforge.env.over(vars, e.vars) }
+    // the text was checked when the config was read
+    let go = try { ciforge.cond.later(s.cond, s.values, vars)? } catch { ciforge.Error { .. } => false }
+    if go { "" } else { ciforge.plan.is_false(s.cond) }
+}
+
 pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits: Vec<Option<Entry>>, wanted: Vec<bool>, look: ciforge.ui.Look, verbose: bool) -> Report
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ciforge.native.CloneSys } {
     let n = plan.steps.len()
@@ -221,10 +247,15 @@ pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits
     for i in 0..n {
         entries.push(hits[i].clone())
         if !wanted[i] { state.push(4) }
-        else if hits[i].is_some() {
+        else if hits[i] is .Some(h) {
             state.push(2)
-            r.cached += 1
-            ui.set(row[i], .Cached, "", ciforge.now_ms())
+            if h.skipped.is_empty() {
+                r.cached += 1
+                ui.set(row[i], .Cached, "", ciforge.now_ms())
+            } else {
+                r.skipped.push(plan.steps[i].name.clone())
+                ui.set(row[i], .Skipped, h.skipped, ciforge.now_ms())
+            }
         } else { state.push(0) }
     }
     let ready = std.sync.Channel.unbounded<Work>()
@@ -256,6 +287,16 @@ pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits
                 } else if go && r.ok {
                     let have: Vec<Entry> = []
                     for d in plan.steps[i].needs { if entries[d] is .Some(e) { have.push(e.clone()) } }
+                    let why = skip_now(plan, i, entries, have)
+                    if !why.is_empty() {
+                        state[i] = 2
+                        let e = Entry { skipped: why.clone() }
+                        entries[i] = .Some(e.clone())
+                        r.skipped.push(plan.steps[i].name.clone())
+                        ui.set(row[i], .Skipped, why, ciforge.now_ms())
+                        if c.save && plan.steps[i].kind == .Script { save(c, plan.steps[i].key, e) }
+                        continue
+                    }
                     state[i] = 1
                     running += 1
                     ui.set(row[i], .Running, "", ciforge.now_ms())
@@ -284,9 +325,7 @@ pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits
                 if verbose { std.sys.Stdio.write_out(look.log(d.log, 0)) ?? () }
                 // the install lives in the worker; host-side builders keep their own cache
                 if c.save && s.kind != .Install && (s.kind == .Script || c.builder == "native") {
-                    try { ciforge.write_atomic("${c.cache}/steps/${s.key}", c.run_tag, std.bytes.of_str(std.json.encode<Entry>(d.entry)))? } catch {
-                        ciforge.Error { what } => std.sys.Stdio.eprintln("ciforge: $what")
-                    }
+                    save(c, s.key, d.entry)
                 }
                 entries[d.at] = .Some(d.entry.clone())
             } else {
