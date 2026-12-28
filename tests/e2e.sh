@@ -9,7 +9,7 @@ if [ ${#groups[@]} -gt 1 ]; then
   rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc
 fi
 g=${groups[0]}; T=$(mktemp -d "${TMPDIR:-/tmp}/ciforge-e2e.XXXXXX"); P=$T/p; mkdir -p "$P"
-unset FORCE_COLOR NO_COLOR GITHUB_ACTIONS; export CIFORGE_CACHE=$T/cache; fails=0; img=cf-e2e-$g
+unset FORCE_COLOR NO_COLOR GITHUB_ACTIONS GITHUB_REF_TYPE GITHUB_REF_NAME GITLAB_CI; export CIFORGE_CACHE=$T/cache; fails=0; img=cf-e2e-$g
 # the same checks on every system; the host group covers the Linux default
 case $g in host|native) ;; maven) export CIFORGE_WORKER_IMAGE=maven:3.9-eclipse-temurin-21;; *) export CIFORGE_WORKER_IMAGE=node:22-slim;; esac
 cleanup() {
