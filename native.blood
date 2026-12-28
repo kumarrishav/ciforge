@@ -1,0 +1,288 @@
+/// Runs steps directly on this machine, with its own tools and no container. Used where the Linux
+/// sandbox in `worker.blood` isn't available, which today means macOS.
+///
+/// Each step gets a private copy of its files, so parallel steps don't overwrite each other. It
+/// is not a sandbox: a step can do whatever the user can.
+namespace ciforge.native
+
+/// Everything lives in one folder per project:
+/// `src/TREE` and `deps/KEY` are kept, `run/STEP` is a running step, `trash` is being deleted.
+pub struct Place {
+    pub dir: str
+    pub cache: str
+    pub run_tag: str
+    /// The shell's variables, as `KEY=VALUE`.
+    pub shell: Vec<str> = []
+}
+
+pub struct Result {
+    pub out: std.sys.Output
+    pub layers: Vec<ciforge.image.Layer> = []
+    /// What the step wrote to `$CIFORGE_ENV`.
+    pub vars: Option<str> = Option.None
+    /// A compiled program for another system among the kept files, when there is none for Linux.
+    pub foreign: str = ""
+    /// Why the step failed although its command passed.
+    pub problem: str = ""
+}
+
+pub shareable extern service CloneSys {
+    @target(os = "macos") fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 = "clonefile";
+}
+
+/// Copies a whole folder without copying its data: files share it until one side changes.
+priv fn clone_fast(from: str, to: str) -> bool needs { CloneSys } {
+    if std.os.target() is .MacOs {
+        provide { std.mem.Arena } {
+            try { CloneSys.clonefile(std.ffi.CStr.from_str(from)?, std.ffi.CStr.from_str(to)?, 0u32) == 0 } catch { _ => false }
+        }
+    } else { false }
+}
+
+priv fn clone(from: str, to: str) needs { std.sys.Process, CloneSys } fails { ciforge.Error } {
+    if clone_fast(from, to) { return }
+    let o = ciforge.run(["cp", "-R", "$from", "$to"], "")?
+    if !ciforge.succeeded(o) { fail ciforge.Error { what: "cannot copy $from: ${o.stderr.trim()}" } }
+}
+
+/// Variables every step gets from the shell: where tools are, and who is using them.
+priv const BASICS: str = "PATH HOME USER LOGNAME SHELL LANG LC_ALL LC_CTYPE JAVA_HOME SSH_AUTH_SOCK HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy"
+
+/// $1 step folder, $2 seconds, $3 what to keep, rest: outputs or jar patterns.
+priv const HEAD: str = r#"
+set -u
+D=$1 limit=$2 collect=$3; shift 3
+die() { echo "ciforge: $*" >&2; exit 97; }
+R=$D/work; mkdir -p "$R"
+cd "$D/app" || exit 97
+touch "$D/stamp"
+# a process group of its own, so that a timeout or Ctrl-C also stops what the step started
+set -m
+c=$CIFORGE_CMD; unset CIFORGE_CMD
+sh -c "$c" < /dev/null &
+step=$!
+( sleep "$limit"; touch "$D/late"; kill -TERM -- "-$step"; sleep 5; kill -KILL -- "-$step" ) > /dev/null 2>&1 < /dev/null &
+guard=$!
+trap 'kill -KILL -- "-$step" "-$guard" 2>/dev/null; exit 130' INT TERM HUP
+wait "$step"; rc=$?
+{ kill -KILL -- "-$guard"; kill -KILL -- "-$step"; wait "$guard"; } 2>/dev/null
+trap - INT TERM HUP
+set +m
+if [ -e "$D/late" ]; then echo "ciforge: stopped after ${limit}s (raise \`timeout\` to allow longer)" >&2; exit 124; fi
+[ $rc -eq 0 ] || exit $rc
+set -eu -o pipefail
+as_step() { "$@"; }
+own() { :; }
+# tells ciforge what to keep: LIST holds paths below DIR, separated by zero bytes
+pack() { [ ! -s "$2" ] || printf '%s\n' "$3" "$1" "$2" >> "$D/kept"; }
+"#
+
+/// Only what the step wrote or changed, like the upper layer of the Linux overlay.
+priv const TAIL: str = r#"
+case $collect in
+  jar) runnable_jar "$@";;
+  all) find . -mindepth 1 \( -path ./node_modules -o -name .DS_Store \) -prune -o -newercm "$D/stamp" -print0 > "$R/list"; pack "$PWD" "$R/list" own;;
+  list)
+    : > "$R/list"
+    for o in "$@"; do
+      o=${o#./}; o=${o%/}
+      find "./$o" ! -name .DS_Store -newercm "$D/stamp" -print0 > "$R/one" 2>/dev/null || true
+      [ -s "$R/one" ] || die "step finished but did not write \`$o\`"
+      cat "$R/one" >> "$R/list"
+    done
+    pack "$PWD" "$R/list" own;;
+esac
+"#
+
+priv fn quiet_remove(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn rename(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Deleting thousands of files takes a moment, so nobody waits for it.
+priv fn discard(p: Place, dir: str, tag: str) needs { std.sys.Fs, std.sys.Process } {
+    let to = "${p.dir}/trash/$tag"
+    if !rename(dir, to) { return }
+    let _ = try { let _ = ciforge.run(["sh", "-c", "rm -rf -- \"$$1\" > /dev/null 2>&1 < /dev/null &", "discard", "$to"], "")?; true } catch { ciforge.Error { .. } => false }
+}
+
+/// A folder for this step, at the same path every time so that tools which record paths give the
+/// same result. Another run of the same project gets a different one.
+priv fn claim(p: Place, step: str, at: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { ciforge.Error } {
+    // a colon would split PATH
+    let name = step.replace(":", "-")
+    let dir = "${p.dir}/run/$name"
+    let pid = "${std.sys.Process.pid()}"
+    for attempt in 0..2u64 {
+        let mine = try { std.sys.Fs.create_dir_mode(dir, 448)?; true } catch { std.sys.IoError { .. } => false }
+        if mine { ciforge.write_atomic("$dir/pid", "p", std.bytes.of_str(pid))?; return dir }
+        let owner = ciforge.read_opt("$dir/pid") ?? ""
+        if owner.is_empty() || attempt > 0 { break }
+        if ciforge.succeeded(ciforge.run(["kill", "-0", "$owner"], "")?) { break }
+        discard(p, dir, "${p.run_tag}-old-$at")
+    }
+    let other = "$dir-${p.run_tag}-$at"
+    ciforge.mkdirs(other)?
+    other
+}
+
+priv fn untar(archive: str, to: str) needs { std.sys.Process } fails { ciforge.Error } {
+    let o = ciforge.run(["tar", "-xf", "$archive", "-C", "$to", "--strip-components", "1"], "")?
+    if !ciforge.succeeded(o) { fail ciforge.Error { what: "cannot unpack $archive: ${o.stderr.trim()}" } }
+}
+
+priv fn sources(p: Place, tree: str, tag: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ciforge.Error } {
+    let dir = "${p.dir}/src/$tree"
+    if !ciforge.exists(dir) {
+        let tmp = "$dir.$tag"
+        ciforge.mkdirs(tmp)?
+        untar("${p.cache}/src/$tree.tar", tmp)?
+        // another step may have been faster with the same files
+        if !rename(tmp, dir) { quiet_remove(tmp) }
+    }
+    ciforge.prune.touch(dir)
+    dir
+}
+
+priv fn named(shell: Vec<str>, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in shell { if names.contains(e[0..(e.find("=") ?? e.len())].clone()) { out.push(e.clone()) } }
+    out
+}
+
+priv fn environment(p: Place, j: ciforge.worker.Job, dir: str) -> Vec<str> {
+    let env = named(p.shell, BASICS.split(" "))
+    for e in ["CI=true", "TMPDIR=$dir/tmp", "CIFORGE_ENV=$dir/tmp/ciforge-env", "npm_config_update_notifier=false", "COREPACK_ENABLE_DOWNLOAD_PROMPT=0"] { env.push(e.clone()) }
+    // file locks let several mvn processes share the user's repository safely
+    if j.maven { env.push("MAVEN_ARGS=-Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-gav") }
+    env = ciforge.env.over(env, j.env)
+    env = ciforge.env.over(env, named(p.shell, j.pass_env))
+    ciforge.env.over(env, ["CIFORGE_CMD=${j.cmd}"])
+}
+
+/// 1 = macOS program, 2 = Linux program, 0 = anything else.
+priv fn program_kind(b: Vec<u8>) -> u8 {
+    if b.len() < 8 { return 0 }
+    let magic = (b[0].to_u64() << 24) | (b[1].to_u64() << 16) | (b[2].to_u64() << 8) | b[3].to_u64()
+    if magic == 0x7f454c46 { return 2 }
+    if magic == 0xcffaedfe { return 1 }
+    // Java classes start with the same four bytes, followed by a version of 45 or more
+    if magic == 0xcafebabe && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] < 40 { return 1 }
+    0
+}
+
+/// Packs what the step kept. `r.foreign` is set when only another system's programs are in there.
+priv fn pack(p: Place, dir: str, jar: bool, mut r: Result) needs { std.sys.Fs } fails { ciforge.Error } {
+    let text = ciforge.read_opt("$dir/kept") ?? return
+    let l = text.trim().split("\n")
+    let linux = false
+    for g in 0..l.len() / 3 {
+        let (kind, base, list) = (l[g * 3].clone(), l[g * 3 + 1].clone(), l[g * 3 + 2].clone())
+        let found = ciforge.read_opt(list) ?? fail ciforge.Error { what: "a kept file has a name that isn't UTF-8" }
+        let paths: Vec<str> = []
+        for f in found.split("\0") { if f.len() > 2 && !paths.contains(f) { paths.push(f.clone()) } }
+        paths.sort()
+        let out: Vec<u8> = []
+        let w = tar.Writer.new()
+        try {
+            for f in paths {
+                let at = "$base/$f"
+                let name = "app/${f[2..f.len()]}"
+                let s = std.sys.Fs.stat(at)?
+                if s.kind is std.sys.FileKind.Dir { w.write_entry(tar.Header.dir("$name/"), "", mut out)? }
+                else if s.kind is std.sys.FileKind.Symlink { w.write_entry(tar.Header.symlink(name, std.sys.Fs.read_link(at)?), "", mut out)? }
+                else if s.kind is std.sys.FileKind.File {
+                    let data = std.sys.Fs.read(at)?
+                    let pk = program_kind(data)
+                    if pk == 2 { linux = true }
+                    if pk == 1 && !jar && r.foreign.is_empty() { r.foreign = f[2..f.len()].clone() }
+                    let h = tar.Header.file(name, data.len())
+                    if (s.mode & 73u16) != 0u16 { h.mode = 493 }
+                    w.write_entry(h, data, mut out)?
+                }
+            }
+            tar.Writer.finish(move w, mut out)?
+        } catch { _ => fail ciforge.Error { what: "cannot pack the step's files (is a file name unusually long or odd?)" } }
+        // the same files were compressed before (typical for dependencies): reuse that
+        let raw = ciforge.sha_hex(out)
+        let known = "${p.dir}/gz/$raw"
+        if ciforge.read_opt(known) is .Some(line) {
+            let part = line.split(" ")
+            if part.len() == 2 && ciforge.exists("${p.cache}/blobs/${part[0]}") {
+                ciforge.prune.touch("${p.cache}/blobs/${part[0]}")
+                r.layers.push(ciforge.image.Layer { raw, gz: part[0].clone(), size: std.num.parse_u64(part[1]) ?? 0, deps: kind == "deps" })
+                continue
+            }
+        }
+        let (layer, gz) = ciforge.image.compress(out)
+        layer.deps = kind == "deps"
+        ciforge.write_atomic("${p.cache}/blobs/${layer.gz}", p.run_tag, gz)?
+        ciforge.write_atomic(known, p.run_tag, std.bytes.of_str("${layer.gz} ${layer.size}"))?
+        r.layers.push(layer)
+    }
+    if linux { r.foreign = "" }
+}
+
+pub fn prepare(p: Place) needs { std.sys.Fs } fails { ciforge.Error } {
+    for d in ["src", "deps", "run", "trash", "gz"] { ciforge.mkdirs("${p.dir}/$d")? }
+}
+
+/// Runs one step. `step` is its name, `at` its number in the plan.
+pub fn exec(p: Place, j: ciforge.worker.Job, step: str, at: u64) -> Result needs { std.sys.Fs, std.sys.Process, CloneSys } fails { ciforge.Error } {
+    let deps_dir = "${p.dir}/deps/${j.key}"
+    if j.collect == "deps" && ciforge.exists(deps_dir) {
+        ciforge.prune.touch(deps_dir)
+        return Result { out: ciforge.run(["echo", "already installed"], "")? }
+    }
+    let dir = claim(p, step, at)?
+    defer discard(p, dir, "${p.run_tag}-$at")
+    clone(sources(p, j.tree, "${p.run_tag}-$at")?, "$dir/app")?
+    ciforge.mkdirs("$dir/tmp")?
+    if !j.deps_key.is_empty() {
+        let from = "${p.dir}/deps/${j.deps_key}"
+        if !ciforge.exists(from) { fail ciforge.Error { what: "installed dependencies disappeared; run again" } }
+        ciforge.prune.touch(from)
+        clone("$from/node_modules", "$dir/app/node_modules")?
+    }
+    for u in j.uses { untar("${p.cache}/blobs/$u", "$dir/app")? }
+
+    let a: Vec<str> = ["bash", "-c", "$HEAD${ciforge.worker.JAR_SCRIPT}$TAIL", "ciforge-step", "$dir", "${j.timeout}", "${j.collect}"]
+    for o in j.outputs { a.push(o.clone()) }
+    let cmd = ciforge.command(a)
+    cmd.stderr = std.sys.Stream.MergeStdout
+    cmd.env = Option.Some(environment(p, j, dir))
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => fail ciforge.Error { what: "cannot start bash" } }
+    let r = Result { out }
+    if !ciforge.succeeded(r.out) { return r }
+    if j.collect == "deps" {
+        ciforge.mkdirs("$dir/app/node_modules")?
+        ciforge.mkdirs("$dir/deps")?
+        let moved = rename("$dir/app/node_modules", "$dir/deps/node_modules") && rename("$dir/deps", deps_dir)
+        if !moved && !ciforge.exists(deps_dir) { r.problem = "cannot keep node_modules" }
+        ciforge.prune.touch(deps_dir)
+        return r
+    }
+    pack(p, dir, j.collect == "jar", mut r)?
+    r.vars = ciforge.read_opt("$dir/tmp/ciforge-env")
+    r
+}
+
+/// Steps to run at once. The machine is also someone's desktop, so half its memory counts.
+pub fn jobs(asked: u64) -> u64 needs { std.sys.Process } fails { ciforge.Error } {
+    if asked > 0 { return asked }
+    let o = ciforge.run(["sh", "-c", "echo $$(sysctl -n hw.ncpu) $$(($$(sysctl -n hw.memsize) / 2097152))"], "")?
+    ciforge.worker.pick_jobs(o.stdout, 0)
+}
+
+priv fn bytes(v: Vec<u8>) -> Vec<u8> { v.clone() }
+
+test "programs for other systems" {
+    assert program_kind(bytes([0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1])) == 1
+    assert program_kind(bytes([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2])) == 1
+    assert program_kind(bytes([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 65])) == 0
+    assert program_kind(bytes([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0])) == 2
+    assert program_kind(bytes([1, 2])) == 0
+}

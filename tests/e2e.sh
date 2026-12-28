@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end checks against real Docker. Usage: tests/e2e.sh [group...]
-# Groups: steps image pnpm push maven host prune. Each uses its own folder, cache and worker.
+# Groups: steps image pnpm push maven host prune native. Each uses its own folder, cache and worker.
 set -uo pipefail; esc=$'\033'
 here=$(cd "$(dirname "$0")/.." && pwd); bin=$here/ciforge
-groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven host prune)
+groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven host prune native)
 if [ ${#groups[@]} -gt 1 ]; then
   pids=(); for g in "${groups[@]}"; do "$0" "$g" & pids+=($!); done
   rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc
@@ -11,7 +11,7 @@ fi
 g=${groups[0]}; T=$(mktemp -d "${TMPDIR:-/tmp}/ciforge-e2e.XXXXXX"); P=$T/p; mkdir -p "$P"
 unset FORCE_COLOR NO_COLOR GITHUB_ACTIONS; export CIFORGE_CACHE=$T/cache; fails=0; img=cf-e2e-$g
 # the same checks on every system; the host group covers the Linux default
-[ "$g" = host ] || case $g in maven) export CIFORGE_WORKER_IMAGE=maven:3.9-eclipse-temurin-21;; *) export CIFORGE_WORKER_IMAGE=node:22-slim;; esac
+case $g in host|native) ;; maven) export CIFORGE_WORKER_IMAGE=maven:3.9-eclipse-temurin-21;; *) export CIFORGE_WORKER_IMAGE=node:22-slim;; esac
 cleanup() {
   "$bin" clean -C "$P" >/dev/null 2>&1
   [ "$g" = push ] && docker rm -f cf-e2e-registry >/dev/null 2>&1
@@ -47,6 +47,8 @@ steps)
   run test; ok "undeclared inputs are missing, not silently stale" '[ $code = 1 ] && has "No such file"'
   printf '[step.test]\nrun = "grep hello dist/a.js"\nneeds = ["build"]\n' > "$P/ciforge.toml"
   run test; ok "needs passes files along" '[ $code = 0 ]'
+  printf '[step.gen]\nrun = "mkdir -p src/gen && echo made > src/gen/x"\noutputs = ["src/gen/**"]\n[step.test]\nrun = "grep made src/gen/x"\nneeds = ["gen"]\n' > "$P/ciforge.toml"
+  run test; ok "outputs takes folder/**" '[ $code = 0 ]'
   printf '[step.lint]\nrun = "echo broken; exit 3"\n' > "$P/ciforge.toml"
   run; ok "a failure stops the image and shows the log" '[ $code = 1 ] && has "| broken" && has "- image"'
   ok "logs are kept, and private" '[ "$(cat "$CIFORGE_CACHE"/logs/*/lint.log)" = broken ] && [ "$(ls -ld "$CIFORGE_CACHE/logs" | cut -c1-10)" = drwx------ ]'
@@ -130,6 +132,55 @@ push)
   docker rmi -f "localhost:38555/$img:v1" >/dev/null 2>&1
   out+=$(docker run --rm "localhost:38555/$img:v1" 2>&1); ok "the pushed image pulls and runs" 'has "hello nobody 1000"'
   ;;
+native)
+  [ "$(uname)" = Darwin ] || { echo "note native: only on a Mac"; exit 0; }
+  app '{"lint":"uname -s; pwd","test":"test -f a.js","build":"mkdir -p dist && cp a.js dist/ && ln -s a.js dist/link.js && chmod +x dist/a.js","start":"node dist/link.js"}'
+  # no Docker in PATH: these steps must not need it
+  nodocker=$T/bin; mkdir -p "$nodocker"; for t in node npm; do ln -s "$(command -v $t)" "$nodocker/$t"; done
+  real=$PATH; PATH=$nodocker:/usr/bin:/bin:/usr/sbin:/sbin
+  run -v lint test build; ok "steps run on this Mac, without Docker" '[ $code = 0 ] && has Darwin && has "3 ran"'
+  run lint test build; ok "cached" 'has " 0 ran"'
+  ok "the project folder is untouched" '[ ! -e "$P/dist" ]'
+  printf '[step.a]\nrun = "echo a > shared; sleep 1; cat shared"\n[step.b]\nrun = "echo b > shared; sleep 1; cat shared"\n[step.env]\nrun = "echo home=$HOME other=$OTHER- ci=$CI; pwd"\n' > "$P/ciforge.toml"
+  OTHER=1 run -v a b env; ok "parallel steps don't overwrite each other" 'grep -q "| a$" <<<"$out" && grep -q "| b$" <<<"$out"'
+  ok "steps get HOME but not unlisted variables" 'has "home=$HOME other=- ci=true"'
+  printf '[step.gen]\nrun = "mkdir -p src/gen && echo made > src/gen/x && echo V=7 >> $CIFORGE_ENV"\noutputs = ["src/gen/**"]\n[step.use]\nrun = "cat src/gen/x; echo v=$V"\nneeds = ["gen"]\n[step.nothing]\nrun = "true"\noutputs = ["a.js"]\n' > "$P/ciforge.toml"
+  run -v use; ok "files and variables reach later steps" 'has "| made" && has "v=7"'
+  run nothing; ok "a file that was already there isn't an output" '[ $code = 1 ] && has "did not write"'
+  printf '[step.slow]\nrun = "sleep 77 & sleep 78"\ntimeout = 1\n[step.left]\nrun = "sleep 79 & echo done"\n[step.bad]\nrun = "echo why; exit 3"\n' > "$P/ciforge.toml"
+  run slow; ok "timeout" '[ $code = 1 ] && has "stopped after 1s"'
+  run left; ok "nothing a step started keeps running" '[ $code = 0 ] && ! pgrep -f "sleep 7[789]" >/dev/null'
+  run bad; ok "a failure shows its log" '[ $code = 1 ] && has "| why"'
+  "$bin" -C "$P" left >/dev/null 2>&1; printf '[step.long]\nrun = "sleep 76"\n' > "$P/ciforge.toml"
+  "$bin" -C "$P" long >/dev/null 2>&1 & w=$!; for i in $(seq 40); do pgrep -f "sleep 76" >/dev/null && break; sleep 0.1; done
+  pkill -INT -P $w bash; wait $w; ok "Ctrl-C stops the step" '! pgrep -f "sleep 76" >/dev/null'
+  printf '[worker]\ntools = ["no-such-tool"]\n' > "$P/ciforge.toml"
+  run lint; ok "a missing tool is named, with what to do" '[ $code = 2 ] && has no-such-tool && has "[worker] image"'
+  rm "$P/ciforge.toml"
+  # a run that was killed leaves its folder; the next one takes over
+  d=$(echo "$CIFORGE_CACHE"/native/*/run); mkdir -p "$d/lint"; echo 999999 > "$d/lint/pid"
+  run -v --no-cache lint; ok "leftovers of a killed run are taken over" '[ $code = 0 ] && has "run/lint/app"'
+  PATH=$real; npm install --silent --prefix "$T/pn" pnpm@10 left-pad@1.3.0 >/dev/null 2>&1; ln -s "$T/pn/node_modules/.bin/pnpm" "$nodocker/pnpm"; PATH=$nodocker:/usr/bin:/bin:/usr/sbin:/sbin
+  mkdir "$T/pp"; echo '{"name":"pp","version":"1.0.0","dependencies":{"left-pad":"1.3.0"},"scripts":{"test":"node -e \"console.log(require('"'left-pad'"')('"'ok'"',5))\""}}' > "$T/pp/package.json"
+  (cd "$T/pp" && "$T/pn/node_modules/.bin/pnpm" install --lockfile-only >/dev/null 2>&1)
+  out=$("$bin" -C "$T/pp" -v test 2>&1); code=$?; ok "pnpm" '[ $code = 0 ] && has "|    ok"'
+  if (PATH=$real; command -v mvn && java -version) >/dev/null 2>&1; then
+    m=$T/mv; mkdir -p "$m/src/main/java/x"; v=$(PATH=$real; java -version 2>&1 | sed -n '1s/.*"\([0-9]*\).*/\1/p')
+    echo "<project><modelVersion>4.0.0</modelVersion><groupId>x</groupId><artifactId>cf-mv</artifactId><version>1</version><properties><maven.compiler.release>$v</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties><build><plugins><plugin><artifactId>maven-jar-plugin</artifactId><configuration><archive><manifest><mainClass>x.Main</mainClass></manifest></archive></configuration></plugin></plugins></build></project>" > "$m/pom.xml"
+    echo 'package x; public class Main { public static void main(String[] a) { System.out.println("hi"); } }' > "$m/src/main/java/x/Main.java"
+    out=$(PATH=$real "$bin" -C "$m" verify 2>&1); code=$?; ok "Maven builds and its jar is found" '[ $code = 0 ] && has "✓ verify"'
+    b=$(ls "$CIFORGE_CACHE"/blobs/* | while read -r f; do tar tzf "$f"; done); ok "the jar is kept for the image" 'grep -q "app/app.jar" <<<"$b"'
+  else echo "note native: no Maven on this Mac, not tested"; fi
+  run clean; ok "clean works without Docker" '[ $code = 0 ] && [ ! -d "$CIFORGE_CACHE/native" ]'
+  PATH=$real
+  if docker info >/dev/null 2>&1; then
+    echo '{"name":"x","version":"1.0.0"}' > /dev/null
+    run; out+=$(docker run --rm "$img" 2>&1); ok "the image runs on Linux" '[ $code = 0 ] && has "hello nobody 1000"'
+    a=$(docker image inspect -f '{{.Id}}' "$img"); run --no-cache; b=$(docker image inspect -f '{{.Id}}' "$img"); ok "the same input gives the same image" '[ "$a" = "$b" ]'
+    printf '[step.build]\nrun = "mkdir -p dist && cp /bin/ls dist/tool && cp a.js dist/"\n' > "$P/ciforge.toml"
+    run; ok "a Mac program can't slip into the image" '[ $code = 1 ] && has "dist/tool" && has "can'"'"'t run in a Linux image"'
+  fi
+  ;;
 prune)
   app '{"build":"mkdir -p dist && cp a.js dist/","start":"node dist/a.js"}'
   printf '[image]\nenabled = false\n' > "$P/ciforge.toml"
@@ -160,9 +211,7 @@ host)
     export PATH=$PATH:/usr/local/bin:/usr/bin:/bin
   fi
   app '{"lint":"git --version","test":"test -f a.js","build":"mkdir -p dist && cp a.js dist/","start":"node dist/a.js"}'
-  run plan
-  if [ "$(uname)" = Linux ]; then ok "the default is this machine's tools" 'has "own tools"'
-  else ok "the default on a Mac is a container" 'has "in node:22-slim"'; fi
+  run plan; ok "the default is this machine's tools" 'has "own tools"'
   printf '[worker]\nimage = "node:22-slim"\n' > "$P/ciforge.toml"; run plan; ok "a named image wins" 'has "in node:22-slim"'
   printf '[worker]\nimage = "host"\ntools = ["git"]\n' > "$P/ciforge.toml"
   run -v; ok "steps use a tool from the machine" '[ $code = 0 ] && has "git version"'

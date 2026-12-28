@@ -10,6 +10,8 @@ pub struct Entry {
     pub ids: Vec<str> = []
     /// `KEY=value`: written to `$CIFORGE_ENV` by this step and the ones before it.
     pub vars: Vec<str> = []
+    /// A kept program that can't run in a Linux image.
+    pub foreign: str = ""
 }
 
 pub struct Context {
@@ -27,6 +29,8 @@ pub struct Context {
     pub save: bool
     /// Where full step logs go.
     pub logs: str
+    /// Set when steps run directly on this machine.
+    pub native: Option<ciforge.native.Place> = Option.None
 }
 
 priv struct Work { at: u64, needs: Vec<Entry> }
@@ -64,7 +68,7 @@ priv fn ensure_tree(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step
     ciforge.write_atomic(path, tag, ciforge.project.tree_tar(p.files, s.files)?)?
 }
 
-priv fn run_script(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step, deps_key: str, w: Work) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ciforge.Error } {
+priv fn run_script(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step, deps_key: str, w: Work) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ciforge.native.CloneSys } fails { ciforge.Error } {
     let id = "${c.run_tag}-${w.at}"
     ensure_tree(c, p, s, id)?
     let uses: Vec<str> = []
@@ -78,6 +82,10 @@ priv fn run_script(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step,
         maven: p.pm == "maven",
     }
     let t = ciforge.now_ms()
+    if c.native is .Some(place) {
+        // `prod` goes into the image, so it is always installed on Linux
+        if s.collect != "prod" { return run_native(place, job, s, w, vars, t)? }
+    }
     let o = ciforge.worker.exec(c.worker, job, c.owner)?
     let ms = ciforge.now_ms() - t
     let layers: Vec<ciforge.image.Layer> = []
@@ -106,6 +114,23 @@ priv fn run_script(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step,
     Done { at: w.at, ok, ms, log, entry: Entry { ms, layers, vars } }
 }
 
+priv fn run_native(place: ciforge.native.Place, job: ciforge.worker.Job, s: ciforge.plan.Step, w: Work, before: Vec<str>, t: u64) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ciforge.native.CloneSys } fails { ciforge.Error } {
+    let r = ciforge.native.exec(place, job, s.name, w.at)?
+    let vars = before.clone()
+    let log = r.out.stdout.clone()
+    let problem = r.problem.clone()
+    if r.vars is .Some(text) {
+        let wrote = try ciforge.env.parse_vars(text)
+        match wrote {
+            .Ok(own) => { vars = ciforge.env.over(vars, own) }
+            .Err(e) => { problem = e.what.clone() }
+        }
+    }
+    if !problem.is_empty() { log.push("\nciforge: $problem\n") }
+    let ms = ciforge.now_ms() - t
+    Done { at: w.at, ok: ciforge.succeeded(r.out) && problem.is_empty(), ms, log, entry: Entry { ms, layers: r.layers.clone(), vars, foreign: r.foreign.clone() } }
+}
+
 priv fn read_blob(c: Context, l: ciforge.image.Layer) -> Vec<u8> needs { std.sys.Fs } fails { ciforge.Error } {
     try { std.sys.Fs.read("${c.cache}/blobs/${l.gz}")? } catch {
         std.sys.IoError { .. } => fail ciforge.Error { what: "a cached layer disappeared; run again" }
@@ -114,6 +139,11 @@ priv fn read_blob(c: Context, l: ciforge.image.Layer) -> Vec<u8> needs { std.sys
 
 priv fn native_image(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step, w: Work) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ciforge.Error } {
     let t = ciforge.now_ms()
+    for e in w.needs {
+        if !e.foreign.is_empty() {
+            fail ciforge.Error { what: "`${e.foreign}` is a program for this machine and can't run in a Linux image. Build it in a container: set `[worker] image`, for example to \"node:22\"" }
+        }
+    }
     let base = ciforge.image.base(c.base_name, c.base_id, c.arch, c.cache)?
     // dependencies first, then sources, then build output, so a build that rewrote a file wins
     let layers: Vec<ciforge.image.Layer> = []
@@ -159,7 +189,7 @@ priv fn host_image(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step,
     Done { at: w.at, ok: ciforge.succeeded(o), ms: ciforge.now_ms() - t, log: o.stdout.clone(), entry: Entry {} }
 }
 
-priv fn perform(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, w: Work) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn perform(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, w: Work) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ciforge.native.CloneSys } {
     let s = plan.steps[w.at]
     try {
         if s.kind == .Image {
@@ -174,7 +204,7 @@ priv fn perform(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan,
 
 /// `hits[i]` is the cached result of step i, if any.
 pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits: Vec<Option<Entry>>, wanted: Vec<bool>, look: ciforge.ui.Look, verbose: bool) -> Report
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, ciforge.native.CloneSys } {
     let n = plan.steps.len()
     let r = Report {}
     // only steps that matter this time get a row

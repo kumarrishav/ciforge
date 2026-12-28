@@ -108,6 +108,19 @@ priv fn env_table(v: toml.Value, at: str) -> Vec<str> fails { ciforge.Error } {
     out
 }
 
+/// `dist/**` means the folder `dist`. Other patterns can't be checked for "nothing written".
+priv fn folders(list: Vec<str>, at: str) -> Vec<str> fails { ciforge.Error } {
+    let out: Vec<str> = []
+    for o in list {
+        let f = if o.ends_with("/**") { o[0..o.len() - 3].clone() } else { o.clone() }
+        if f.contains("*") || f.contains("?") || f.is_empty() || f.starts_with("/") || f.split("/").contains("..") {
+            fail bad("`$at` takes files and folders in the project, such as \"dist\"; `$o` doesn't work")
+        }
+        out.push(f)
+    }
+    out
+}
+
 /// Step names become file names, env values and log labels.
 priv fn valid_name(s: str) -> bool {
     if s.is_empty() || s.len() > 40 { return false }
@@ -128,7 +141,7 @@ priv fn step(name: str, v: toml.Value) -> StepCfg fails { ciforge.Error } {
         if k == "run" { s.run = .Some(text(val, p)?) }
         else if k == "needs" && name != "install" { s.needs = .Some(texts(val, p)?) }
         else if k == "inputs" { s.inputs = texts(val, p)? }
-        else if k == "outputs" && name != "install" { s.outputs = .Some(texts(val, p)?) }
+        else if k == "outputs" && name != "install" { s.outputs = .Some(folders(texts(val, p)?, p)?) }
         else if k == "env" { s.env = env_table(val, p)? }
         else if k == "pass_env" { s.pass_env = texts(val, p)? }
         else if k == "timeout" { s.timeout = count(val, p)? }
@@ -275,4 +288,12 @@ test "host worker" {
     assert c.worker_image == "maven:3.9-eclipse-temurin-17"
     let msg = try { let _ = parse("[worker]\nimage = \"x\"\ntools = [\"protoc\"]\n")?; "" } catch { ciforge.Error { what } => what }
     assert msg.contains("worker.tools")
+}
+
+test "outputs" {
+    let c = parse("[step.a]\nrun = \"x\"\noutputs = [\"src/gen/**\", \"a.txt\"]\n")?
+    assert std.text.join(c.steps[0].outputs.clone() ?? [], " ") == "src/gen a.txt"
+    for no in ["*.js", "../x", "/tmp/x", "/**"] {
+        assert try { let _ = parse("[step.a]\noutputs = [\"$no\"]\n")?; false } catch { ciforge.Error { .. } => true }
+    }
 }

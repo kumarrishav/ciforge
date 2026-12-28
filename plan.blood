@@ -28,7 +28,9 @@ pub struct Plan {
 }
 
 /// Image ids decide cache keys, so a moved tag is a cache miss, never a stale hit.
-pub struct Ids { pub worker: str, pub base: str }
+/// What steps run in. `linux` is the image that installs what goes into the final image, when
+/// that isn't the same as `worker`.
+pub struct Ids { pub worker: str, pub base: str, pub linux: str = "" }
 
 pub fn Plan.index(p: Plan, name: str) -> Option<u64> {
     for i in 0..p.steps.len() { if p.steps[i].name == name { return .Some(i) } }
@@ -209,7 +211,7 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
     if native && p.has_prod_deps {
         let cmd = install_cmd(p.pm, true)
         let k = ciforge.Key.new("prod-deps")
-        k.add(ids.worker)
+        k.add(if ids.linux.is_empty() { ids.worker } else { ids.linux })
         k.add(cmd)
         k.add_all(facts)
         env_facts(mut k, c.install.env, c.install.pass_env)
@@ -236,9 +238,6 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
     let cmd = if c.image.builder == "custom" { c.image.run.clone() }
         else if c.image.builder == "buildkit" { "docker buildx build --load -f ${c.image.dockerfile} -t $$CIFORGE_IMAGE ." }
         else { "write layers onto ${c.image.base}, then docker load" }
-    if native && c.image.cmd.is_empty() && start_cmd(p).is_empty() {
-        fail ciforge.Error { what: "don't know how to start the app: add a `start` script to package.json, or set `cmd` in [image]" }
-    }
     let tree = ciforge.project.tree_hash(p.files, files)
     let k = ciforge.Key.new("image")
     k.add(ids.base)

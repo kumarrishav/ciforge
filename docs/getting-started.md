@@ -36,8 +36,8 @@ include = ["public/**"]
 
 ## Maven
 
-Your project needs a `pom.xml`. On Linux, ciforge uses the machine's Java and Maven. On a Mac, you don't need them
-installed.
+Your project needs a `pom.xml`. ciforge uses the Java and Maven installed on your machine. To build without them, set
+`[worker] image = "maven:3.9-eclipse-temurin-21"`.
 
 | Step | Command | Waits for |
 |---|---|---|
@@ -61,10 +61,9 @@ All of these go in `ciforge.toml`. Run `ciforge plan` afterwards to see the exac
 
 ### Use curl, git or another tool in a step
 
-**On Linux**, steps can run anything installed on the machine. There's nothing to set up.
+Steps can run anything installed on your machine. There's nothing to set up.
 
-**On a Mac**, steps run in a container. The standard Node.js image is small: it has no `curl`, `git`, `python3` or `make`.
-The Maven image has `curl` and `git`. To get more, use another image. This setting also applies on Linux:
+If you want the same tools on every machine instead, run steps in a container:
 
 ```toml
 [worker]
@@ -135,11 +134,12 @@ pass_env = ["DATABASE_URL"]
 ```
 
 ```sh
-export DATABASE_URL="postgres://user:pass@host.docker.internal:5432/mydb"
+export DATABASE_URL="postgres://user:pass@localhost:5432/mydb"              # on a Mac
+export DATABASE_URL="postgres://user:pass@host.docker.internal:5432/mydb"   # on Linux
 ciforge test
 ```
 
-Inside a step, `localhost` is the container; `host.docker.internal` is your machine.
+On Linux a step has its own network, where `localhost` is not your machine.
 
 ### Only rerun lint when source files change
 

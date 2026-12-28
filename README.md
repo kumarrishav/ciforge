@@ -3,7 +3,7 @@
 [![CI](https://github.com/kumarrishav/ciforge/actions/workflows/ci.yml/badge.svg)](https://github.com/kumarrishav/ciforge/actions/workflows/ci.yml)
 
 A fast CI engine for Node.js and Maven projects. Run one command in your project: it installs, lints, tests and builds
-in isolated Linux steps, skips everything that hasn't changed, and ends with a Docker image.
+in parallel, skips everything that hasn't changed, and ends with a Docker image.
 
 Partway through a run, and at the end:
 
@@ -27,8 +27,8 @@ $ ciforge
 - **Cached by content.** A step whose inputs didn't change doesn't run. README edits trigger nothing.
 - **No `docker build`.** ciforge writes image layers itself and hands Docker only the new ones.
 - **Clear output.** Live timers in a terminal, plain lines in CI, and errors at the end where you can find them.
-- **Your tools or ours.** On Linux, steps use the tools installed on the machine. On a Mac, or if you ask, they use a
-  container image.
+- **Your tools or ours.** Steps use the tools installed on your machine, on Linux and on a Mac. Name an image to run
+  them in a container instead.
 - **Everything can be replaced.** Any command, the images, or the whole Docker step.
 
 > [!WARNING]
@@ -37,7 +37,7 @@ $ ciforge
 
 ## Install
 
-You need Docker 25 or newer, and [Blood](https://github.com/anomalyco/blood) 0.0.25 to build ciforge. Blood supports
+You need Docker 25 or newer (on a Mac, only to make images), and [Blood](https://github.com/anomalyco/blood) 0.0.25 to build ciforge. Blood supports
 macOS 15+ on Apple Silicon (with Xcode Command Line Tools) and Linux with Clang 16+.
 
 ```sh

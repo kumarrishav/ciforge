@@ -126,11 +126,19 @@ pack() {
   fi
   echo "$raw $gz $size $3" >> "$B.meta"; chown "$owner" "$B.meta"
 }
+own() { chown "$uid:$uid" "$1"; }
+as_step() {
+  setpriv --reuid "$uid" --regid "$uid" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs "$@"
+}
+"#
+
+/// Finds and opens a runnable jar. Works with GNU and macOS tools. Needs `$R` (a scratch folder)
+/// and the functions `die`, `own`, `as_step` and `pack`.
+pub const JAR_SCRIPT: str = r#"
 # unjar DIR [FILE]: opens $jar; the archive is build output, so open it without privileges
 unjar() {
-  mkdir -p "$1"; chown "$uid:$uid" "$1"
-  (cd "$1" && shift && setpriv --reuid "$uid" --regid "$uid" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
-    jar -J-XX:TieredStopAtLevel=1 xf "$jar" "$@") || die "cannot open $jar"
+  mkdir -p "$1"; own "$1"
+  (cd "$1" && shift && as_step jar -J-XX:TieredStopAtLevel=1 xf "$jar" "$@") || die "cannot open $jar"
 }
 # manifest FILE KEY: long lines are folded with a leading space
 manifest() { tr -d '\r' < "$1" | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n //g' | sed -n "s/^$2: *//p" | head -1; }
@@ -181,6 +189,9 @@ runnable_jar() {
   pack "$L" "$R/own.list" own
 }
 
+"#
+
+priv const COLLECT_SCRIPT: str = r#"
 kind=own
 case $collect in
   none) exit 0;;
@@ -325,7 +336,7 @@ pub fn exec(w: Worker, j: Job, owner: str) -> std.sys.Output needs { std.sys.Pro
     for e in j.pass_env { a.push("-e"); a.push(e.clone()) }
     a.push("-e")
     a.push("CIFORGE_CMD=${j.cmd}")
-    for x in ["${w.name}", "bash", "-c", "$STEP_SCRIPT", "ciforge-step", "${j.run_id}", "${j.tree}", "${j.deps_key}", "${j.key}", "${j.collect}", "${j.timeout}", "${j.uses.len()}", "$owner"] {
+    for x in ["${w.name}", "bash", "-c", "$STEP_SCRIPT$JAR_SCRIPT$COLLECT_SCRIPT", "ciforge-step", "${j.run_id}", "${j.tree}", "${j.deps_key}", "${j.key}", "${j.collect}", "${j.timeout}", "${j.uses.len()}", "$owner"] {
         a.push(x.clone())
     }
     for u in j.uses { a.push(u.clone()) }

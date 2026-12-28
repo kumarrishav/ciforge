@@ -10,7 +10,7 @@ First version.
 - Live, colored output in a terminal, plain output elsewhere, and saved step logs
 - `pass_env` takes names, prefixes such as `APP_*`, or `*`
 - `[env]` and `[project] pass_env` for every step, and `host.docker.internal` on Linux
-- On Linux, steps use the machine's own tools unless `[worker] image` names an image
+- Steps use the machine's own tools, on Linux and macOS, unless `[worker] image` names an image
 - Steps hand variables to later steps through `$CIFORGE_ENV`
 - Old results, workers and downloads are removed once a day, or with `ciforge prune`
 - `ciforge.toml` to change any step

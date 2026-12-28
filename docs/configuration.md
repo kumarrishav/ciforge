@@ -54,7 +54,7 @@ Changes a standard step, or adds a new one.
 | `run` | the script of that name | Shell command |
 | `needs` | none | Steps that must pass first. Their kept files appear in this step |
 | `inputs` | every file that isn't ignored | Only these files, plus `package.json` or `pom.xml`, exist in the step |
-| `outputs` | everything for `build`, else none | Files or folders to keep. They go into the image |
+| `outputs` | everything for `build`, else none | Files or folders to keep, such as `dist` or `dist/**`. They go into the image |
 | `env` | none | Table of variables |
 | `pass_env` | none | Variables to take from your shell: names, patterns like `"APP_*"`, or `"*"`. See below |
 | `timeout` | 600 | Seconds |
@@ -104,8 +104,8 @@ needs = ["version"]
 
 ### Services on the host machine
 
-Inside a step, `localhost` is the container. Use `host.docker.internal` to reach the machine that runs ciforge. On Linux
-the service has to accept connections from Docker's network, not only from `127.0.0.1`.
+On a Mac, steps use `localhost` as usual, unless `[worker] image` names an image. On Linux, and in any container,
+`localhost` is the container: use `host.docker.internal` to reach the machine that runs ciforge. On Linux the service has to accept connections from Docker's network, not only from `127.0.0.1`.
 
 File patterns: `*` and `?` stay within one folder, `**` crosses folders, a folder name means everything in it, and `!pattern`
 takes files out again.
@@ -133,26 +133,31 @@ to stay enabled and without its own `outputs`.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `image` | Linux: `"host"`. Mac: `node:22-slim` or `maven:3.9-eclipse-temurin-VERSION` | Where steps find their tools: this machine, or an image based on Debian or Ubuntu |
+| `image` | `"host"` | Where steps find their tools: `"host"` is this machine. Otherwise an image based on Debian or Ubuntu |
 | `tools` | none | With `"host"`: commands whose upgrade should rerun your steps, such as `["protoc"]`. Never needed for access |
-| `jobs` | one per CPU, at most one per GiB of Docker's memory | Steps to run at once |
+| `jobs` | one per CPU, at most one per GiB of memory (Docker's, or half the Mac's) | Steps to run at once |
 
 ### Using the machine's own tools
 
-This is the default on Linux, and needs no setting. Steps use the machine's Node.js or Java, its `PATH` and `JAVA_HOME`, and anything else installed there. They keep
-their private copy of the project folder and see the rest of the machine read-only, so parallel steps still can't disturb
-each other.
+This is the default, and needs no setting. Steps use the Node.js or Java that is installed, your `PATH` and `JAVA_HOME`,
+and any other command on the machine. If the project's tools aren't installed, ciforge says which one is missing.
 
-- **Linux only.** A Mac uses a container, because steps make files for a Linux image. Docker must run on the same machine,
-  so this doesn't work from inside a CI job's own container.
-- **Versions are yours to match.** The machine's Java must be at least the version in `pom.xml`, and Node.js should be the
-  same major version as `[image] base`.
+| | Linux | Mac |
+|---|---|---|
+| Project files | a private copy for each step | a private copy for each step |
+| The rest of the machine | readable, not changeable | **readable and changeable**, as when you run the command yourself |
+| `HOME` | `/tmp`, private to the step | your home folder, so `~/.npmrc` and `~/.m2` apply |
+| Docker | needed for every step, on the same machine | needed only for `prod-deps` and `image` |
+
 - **Every installed command works without listing it.** ciforge reruns steps when Node.js, npm, pnpm, Java or Maven is
   upgraded. If another tool's version changes what you build, add it: `tools = ["protoc"]`.
-- **Steps can read the machine's files**, including the home folder of the user who runs ciforge, with its keys and
-  tokens. To prevent that, use a container.
-- `/tmp`, `/run`, `/app` and `/cache` are ciforge's own inside a step, so tools there and the Docker socket aren't available.
-- Production dependencies (`prod-deps`) still install in the standard container, so native packages match the image.
+- **Versions are yours to match.** The machine's Java must be at least the version in `pom.xml`, and Node.js should be the
+  same major version as `[image] base`.
+- **The image always gets Linux packages.** `prod-deps` installs them in a standard Linux container, on every system.
+- **On a Mac, a build that keeps compiled Mac programs can't make an image.** ciforge stops and names the file. Use a
+  container for such a project.
+- **On Linux**, `/tmp`, `/run`, `/app` and `/cache` are ciforge's own inside a step, so tools there and the Docker socket
+  aren't available. It doesn't work from inside a CI job's own container.
 
 ### Using a container instead
 
