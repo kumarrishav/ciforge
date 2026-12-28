@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Without Docker, steps run directly on the machine, also on Linux. Only the image is skipped, with a warning
+
 ## 0.1.0
 
 First version. It's early: settings may still change before 1.0.

@@ -419,14 +419,18 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     // the only questions a fully cached run has to ask Docker, asked together
     let names: Vec<str> = ["${c.worker_image}", "${c.image.base}", "${tags[0]}"]
     let infos: Vec<ImageInfo> = [ImageInfo {}, ImageInfo {}, ImageInfo {}]
+    // why Docker can't be used, if steps can do without it
+    let trouble = ""
     if docker {
         let found = std.tasks.par_map(names) { n => try image_info(n) }
         let worker_used = !direct || (native && p.has_prod_deps)
-        for i in 0..3u64 {
+        if c.host { for f in found { if f is .Err(e) { trouble = e.what.clone() } } }
+        if !trouble.is_empty() { direct = true }
+        else { for i in 0..3u64 {
             let info = match found[i] { .Ok(x) => x.clone(), .Err(e) => fail Error { what: e.what.clone() } }
             if info.id.is_empty() && ((i == 0 && worker_used) || (i == 1 && native)) { info = need_image(names[i])? }
             infos[i] = info
-        }
+        } }
     }
     let worker_id = if direct { "native " } else { infos[0].id.clone() }
     if c.host {
@@ -445,6 +449,15 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     }
     // nothing else uses these
     if plan.index("image") is .Some(i) { if !plan.steps[i].skip.is_empty() && o.steps.is_empty() { if plan.index("prod-deps") is .Some(d) { asked[d] = false } } }
+    if !trouble.is_empty() {
+        let skips = makes_image && o.steps.is_empty() && !o.push && o.tag.is_empty()
+        if skips { for name in ["image", "prod-deps"] { if plan.index(name) is .Some(i) { asked[i] = false } } }
+        // on a Mac, steps never use Docker
+        let what = if exists("/proc/version") { "steps run directly on this machine, without a sandbox" } else { "" }
+        if skips { what = if what.is_empty() { "the image is skipped" } else { "$what, and the image is skipped" } }
+        let why = trouble.split("\n")
+        if !what.is_empty() { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} no Docker, so $what (${why[why.len() - 1]})") }
+    }
     let hits: Vec<Option<ciforge.engine.Entry>> = []
     for s in plan.steps {
         if !s.skip.is_empty() { hits.push(.Some(ciforge.engine.Entry { skipped: s.skip.clone() })); continue }
@@ -461,6 +474,11 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     let named = !o.steps.is_empty()
     ciforge.engine.settle(plan, mut hits)
     let (wanted, misses) = needed(plan, hits, asked, named)
+    if !trouble.is_empty() {
+        for name in ["image", "prod-deps"] {
+            if plan.index(name) is .Some(i) { if wanted[i] && plan.steps[i].skip.is_empty() { fail Error { what: "`$name` needs Docker. $trouble" } } }
+        }
+    }
     let from_store: u64 = 0
     let gone: Vec<str> = []
     if misses {
@@ -581,7 +599,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         try {
             let o = parse_args(std.os.args())?
             if o.cmd == "help" { std.sys.Stdio.write_out(HELP) ?? (); return 0 }
-            if o.cmd == "version" { std.sys.Stdio.write_out("ciforge 0.1.0\n") ?? (); return 0 }
+            if o.cmd == "version" { std.sys.Stdio.write_out("ciforge 0.1.1\n") ?? (); return 0 }
             let look = ciforge.ui.Look.detect(o.quiet)
             main_run(o, look)?
         } catch {

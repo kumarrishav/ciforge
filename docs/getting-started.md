@@ -1,6 +1,6 @@
 # Getting started
 
-Install ciforge as described in the [README](../README.md#install), and make sure Docker is running.
+Install ciforge as described in the [README](../README.md#install), and start Docker if you want an image. [Without Docker](configuration.md#without-docker), the steps still run.
 
 ## Node.js
 

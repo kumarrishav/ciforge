@@ -12,6 +12,12 @@ g=${groups[0]}; T=$(mktemp -d "${TMPDIR:-/tmp}/ciforge-e2e.XXXXXX"); P=$T/p; mkd
 unset FORCE_COLOR NO_COLOR GITHUB_ACTIONS GITHUB_REF_TYPE GITHUB_REF_NAME GITLAB_CI; export CIFORGE_CACHE=$T/cache; fails=0; img=cf-e2e-$g
 # the same checks on every system; the host group covers the Linux default
 case $g in host|native|cachenative|partsnative) ;; maven) export CIFORGE_WORKER_IMAGE=maven:3.9-eclipse-temurin-21;; *) export CIFORGE_WORKER_IMAGE=node:22-slim;; esac
+# Linux without Docker: a command that answers like one whose service is down
+nodocker=$T/bin; mkdir -p "$nodocker"
+if [ "$(uname)" != Darwin ]; then
+  printf '#!/bin/sh\necho "Cannot connect to the Docker daemon" >&2; exit 1\n' > "$nodocker/docker"; chmod +x "$nodocker/docker"
+  case $g in cachenative|partsnative) PATH=$nodocker:$PATH;; esac
+fi
 cleanup() {
   "$bin" clean -C "$P" >/dev/null 2>&1
   [ "$g" = push ] && docker rm -f cf-e2e-registry >/dev/null 2>&1
@@ -304,14 +310,16 @@ push)
   out+=$(docker run --rm "localhost:38555/$img:v1" 2>&1); ok "the pushed image pulls and runs" 'has "hello nobody 1000"'
   ;;
 native)
-  [ "$(uname)" = Darwin ] || { echo "note native: only on a Mac"; exit 0; }
   app '{"lint":"uname -s; pwd","test":"test -f a.js","build":"mkdir -p dist && cp a.js dist/ && ln -s a.js dist/link.js && chmod +x dist/a.js","start":"node dist/link.js"}'
   # no Docker in PATH: these steps must not need it
-  nodocker=$T/bin; mkdir -p "$nodocker"; for t in node npm; do ln -s "$(command -v $t)" "$nodocker/$t"; done
+  for t in node npm; do ln -s "$(command -v $t)" "$nodocker/$t"; done
   real=$PATH; PATH=$nodocker:/usr/bin:/bin:/usr/sbin:/sbin
-  run -v lint test build; ok "steps run on this Mac, without Docker" '[ $code = 0 ] && has Darwin && has "3 ran"'
+  run -v lint test build; ok "steps run on this machine, without Docker" '[ $code = 0 ] && has "$(uname -s)" && has "3 ran"'
   run lint test build; ok "cached" 'has " 0 ran"'
   ok "the project folder is untouched" '[ ! -e "$P/dist" ]'
+  run; ok "without Docker only the image is skipped, with a warning" '[ $code = 0 ] && has "no Docker, so" && has "image is skipped" && has "✓ passed"'
+  run --push; ok "asking for the image without Docker is an error" '[ $code = 2 ] && has "needs Docker"'
+  run --tag v1; ok "so is naming a tag for it" '[ $code = 2 ] && has "needs Docker"'
   printf '[step.a]\nrun = "echo a > shared; sleep 1; cat shared"\n[step.b]\nrun = "echo b > shared; sleep 1; cat shared"\n[step.env]\nrun = "echo home=$HOME other=$OTHER- ci=$CI; pwd"\n' > "$P/ciforge.toml"
   OTHER=1 run -v a b env; ok "parallel steps don't overwrite each other" 'grep -q "\[a\] *a$" <<<"$out" && grep -q "\[b\] *b$" <<<"$out"'
   ok "steps get HOME but not unlisted variables" 'has "home=$HOME other=- ci=true"'
@@ -345,9 +353,9 @@ native)
     m=$T/mv; mkdir -p "$m/src/main/java/x"; v=$(PATH=$real; java -version 2>&1 | sed -n '1s/.*"\([0-9]*\).*/\1/p')
     echo "<project><modelVersion>4.0.0</modelVersion><groupId>x</groupId><artifactId>cf-mv</artifactId><version>1</version><properties><maven.compiler.release>$v</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties><build><plugins><plugin><artifactId>maven-jar-plugin</artifactId><configuration><archive><manifest><mainClass>x.Main</mainClass></manifest></archive></configuration></plugin></plugins></build></project>" > "$m/pom.xml"
     echo 'package x; public class Main { public static void main(String[] a) { System.out.println("hi"); } }' > "$m/src/main/java/x/Main.java"
-    out=$(PATH=$real "$bin" -C "$m" verify 2>&1); code=$?; ok "Maven builds and its jar is found" '[ $code = 0 ] && has "✓ verify"'
+    out=$(PATH=$nodocker:$real "$bin" -C "$m" verify 2>&1); code=$?; ok "Maven builds and its jar is found" '[ $code = 0 ] && has "✓ verify"'
     b=$(ls "$CIFORGE_CACHE"/blobs/* | while read -r f; do tar tzf "$f"; done); ok "the jar is kept for the image" 'grep -q "app/app.jar" <<<"$b"'
-  else echo "note native: no Maven on this Mac, not tested"; fi
+  else echo "note native: no Maven on this machine, not tested"; fi
   w=$T/mw; mkdir "$w"; echo '<project><modelVersion>4.0.0</modelVersion><groupId>x</groupId><artifactId>cf-mw</artifactId><version>1</version></project>' > "$w/pom.xml"
   printf '#!/bin/sh\necho wrapper "$@"\n' > "$w/mvnw"; chmod +x "$w/mvnw"; printf '[image]\nenabled = false\n[step.verify]\nrun = "./mvnw -B verify"\n' > "$w/ciforge.toml"
   out=$("$bin" -C "$w" -v 2>&1); code=$?; ok "a Maven wrapper works without mvn" '[ $code = 0 ] && has "wrapper -B verify"'
@@ -357,8 +365,10 @@ native)
     echo '{"name":"x","version":"1.0.0"}' > /dev/null
     run; out+=$(docker run --rm "$img" 2>&1); ok "the image runs on Linux" '[ $code = 0 ] && has "hello nobody 1000"'
     a=$(docker image inspect -f '{{.Id}}' "$img"); run --no-cache; b=$(docker image inspect -f '{{.Id}}' "$img"); ok "the same input gives the same image" '[ "$a" = "$b" ]'
+    if [ "$(uname)" = Darwin ]; then
     printf '[step.build]\nrun = "mkdir -p dist && cp /bin/ls dist/tool && cp a.js dist/"\n' > "$P/ciforge.toml"
     run; ok "a Mac program can't slip into the image" '[ $code = 1 ] && has "dist/tool" && has "can'"'"'t run in a Linux image"'
+    fi
   fi
   ;;
 prune)

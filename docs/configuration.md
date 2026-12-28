@@ -331,7 +331,7 @@ and any other command on the machine. If the project's tools aren't installed, c
 | Project files | a private copy for each step | a private copy for each step |
 | The rest of the machine | readable, not changeable | **readable and changeable**, as when you run the command yourself |
 | `HOME` | `/tmp`, private to the step | your home folder, so `~/.npmrc` and `~/.m2` apply |
-| Docker | needed for every step, on the same machine | needed only for `prod-deps` and `image` |
+| Docker | used as a sandbox around each step, if it's there; needed for `prod-deps` and `image` | needed only for `prod-deps` and `image` |
 
 - **Every installed command works without listing it.** ciforge reruns steps when Node.js, npm, pnpm, Java or Maven is
   upgraded. If another tool's version changes what you build, add it: `tools = ["protoc"]`.
@@ -341,7 +341,23 @@ and any other command on the machine. If the project's tools aren't installed, c
 - **On a Mac, a build that keeps compiled Mac programs can't make an image.** ciforge stops and names the file. Use a
   container for such a project.
 - **On Linux**, `/tmp`, `/run`, `/app` and `/cache` are ciforge's own inside a step, so tools there and the Docker socket
-  aren't available. It doesn't work from inside a CI job's own container.
+  aren't available. Inside a CI job's own container this works only [without Docker](#without-docker).
+
+### Without Docker
+
+If Docker isn't installed or isn't running, for example inside a container, steps still run, directly on the machine:
+
+```console
+$ ciforge
+warning no Docker, so steps run directly on this machine, without a sandbox, and the image is skipped (...)
+```
+
+- On Linux, everything in the Mac column above then applies: steps can change files outside the project, and `HOME` is yours.
+- Each step still gets its own copy of the project and of `node_modules`. Without Docker's file system this is a real copy
+  on most Linux disks, so large projects take longer.
+- `--push`, `--tag` and `ciforge image` ask for the image, so without Docker they stop with an error.
+- Results made with and without the sandbox are cached separately.
+- If `[worker] image` names an image, Docker is needed for every step.
 
 ### Using a container instead
 

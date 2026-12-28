@@ -1,5 +1,5 @@
 /// Runs steps directly on this machine, with its own tools and no container. Used where the Linux
-/// sandbox in `worker.blood` isn't available, which today means macOS.
+/// sandbox in `worker.blood` isn't available: on macOS, and on Linux without Docker.
 ///
 /// Each step gets a private copy of its files, so parallel steps don't overwrite each other. It
 /// is not a sandbox: a step can do whatever the user can.
@@ -41,7 +41,10 @@ priv fn clone_fast(from: str, to: str) -> bool needs { CloneSys } {
 
 priv fn clone(from: str, to: str) needs { std.sys.Process, CloneSys } fails { ciforge.Error } {
     if clone_fast(from, to) { return }
-    let o = ciforge.run(["cp", "-R", "$from", "$to"], "")?
+    let how: Vec<str> = if std.os.target() is .MacOs { ["cp", "-Rp"] } else { ["cp", "-a", "--reflink=auto"] }
+    how.push(from.clone())
+    how.push(to.clone())
+    let o = ciforge.run(how, "")?
     if !ciforge.succeeded(o) { fail ciforge.Error { what: "cannot copy $from: ${o.stderr.trim()}" } }
 }
 
@@ -56,6 +59,8 @@ die() { echo "ciforge: $*" >&2; exit 97; }
 R=$D/work; mkdir -p "$R"
 cd "$D/app" || exit 97
 touch "$D/stamp"
+# Linux counts file times in ticks of a few milliseconds; the step's first file has to be newer
+[ "$(uname)" = Darwin ] || sleep 0.01
 c=$CIFORGE_CMD ending=${CIFORGE_ENDING:-} always=${CIFORGE_ALWAYS:-}; unset CIFORGE_CMD CIFORGE_ENDING CIFORGE_ALWAYS
 step= guard=
 trap 'kill -KILL -- "-$step" "-$guard" 2>/dev/null; exit 130' INT TERM HUP
@@ -148,7 +153,7 @@ priv fn claim(p: Place, step: str, at: u64) -> str needs { std.sys.Fs, std.sys.P
         if mine { ciforge.write_atomic("$dir/pid", "p", std.bytes.of_str(pid))?; return dir }
         let owner = ciforge.read_opt("$dir/pid") ?? ""
         if owner.is_empty() || attempt > 0 { break }
-        if ciforge.succeeded(ciforge.run(["kill", "-0", "$owner"], "")?) { break }
+        if ciforge.succeeded(ciforge.run(["sh", "-c", "kill -0 \"$$1\"", "alive", "$owner"], "")?) { break }
         discard(p, dir, "${p.run_tag}-old-$at")
     }
     let other = "$dir-${p.run_tag}-$at"
@@ -157,7 +162,7 @@ priv fn claim(p: Place, step: str, at: u64) -> str needs { std.sys.Fs, std.sys.P
 }
 
 priv fn untar(archive: str, to: str) needs { std.sys.Process } fails { ciforge.Error } {
-    let o = ciforge.run(["tar", "-xf", "$archive", "-C", "$to", "--strip-components", "1"], "")?
+    let o = ciforge.run(["tar", "--no-same-owner", "-xf", "$archive", "-C", "$to", "--strip-components", "1"], "")?
     if !ciforge.succeeded(o) { fail ciforge.Error { what: "cannot unpack $archive: ${o.stderr.trim()}" } }
 }
 
@@ -319,10 +324,18 @@ pub fn exec(p: Place, j: ciforge.worker.Job, step: str, at: u64) -> Result needs
     r
 }
 
-/// Steps to run at once. The machine is also someone's desktop, so half its memory counts.
+/// Steps to run at once. A Mac is also someone's desktop, so half its memory counts. A container
+/// can have less memory than its machine.
 pub fn jobs(asked: u64) -> u64 needs { std.sys.Process } fails { ciforge.Error } {
     if asked > 0 { return asked }
-    let o = ciforge.run(["sh", "-c", "echo $$(sysctl -n hw.ncpu) $$(($$(sysctl -n hw.memsize) / 2097152))"], "")?
+    let probe = r#"
+if [ "$(uname)" = Darwin ]; then echo "$(sysctl -n hw.ncpu) $(($(sysctl -n hw.memsize) / 2097152))"; exit; fi
+m=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+l=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)
+case $l in ''|*[!0-9]*) ;; *) [ $((l / 1048576)) -ge "$m" ] || m=$((l / 1048576));; esac
+echo "$(nproc) $m"
+"#
+    let o = ciforge.run(["sh", "-c", "$probe"], "")?
     ciforge.worker.pick_jobs(o.stdout, 0)
 }
 

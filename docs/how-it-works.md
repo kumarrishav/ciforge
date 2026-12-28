@@ -46,10 +46,10 @@ It stays up between runs, so a step costs a process, not a container start. For 
 Everything a step writes lands in the overlay's upper layer. That is how parallel steps stay apart, and how ciforge knows
 what a step produced. See [SECURITY.md](../SECURITY.md) for what this does not protect against.
 
-## On a Mac
+## On a Mac, or without Docker
 
-macOS has no overlays or namespaces, so steps run as ordinary processes of yours. Each gets a private copy of the project
-and `node_modules`. The file system shares the data between copies, so making one is quick. What a step wrote is found by
+macOS has no overlays or namespaces, and on Linux Docker provides them. Without them, steps run as ordinary processes of yours. Each gets a private copy of the project
+and `node_modules`. A Mac's file system shares the data between copies, so making one is quick; most Linux disks can't. What a step wrote is found by
 looking for files that changed since it started. When it ends, everything it started is stopped.
 
 This keeps parallel steps apart, but it isn't a sandbox.
