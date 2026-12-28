@@ -12,6 +12,7 @@ pub struct Layer {
     pub deps: bool = false
 }
 
+@derive(std.Json)
 pub struct Base { pub manifest: str, pub config: str }
 
 priv fn json_bad(what: str) -> ciforge.Error { ciforge.Error { what: "unexpected Docker data: $what" } }
@@ -54,6 +55,19 @@ priv fn blob(tmp: str, d: str) -> str needs { std.sys.Fs } fails { ciforge.Error
 }
 
 /// Reads the base image's manifest and config, once per base image id.
+/// Whether `base` can answer without exporting the image.
+pub fn has_base(id: str, cache: str) -> bool needs { std.sys.Fs } {
+    let dir = "$cache/bases/${ciforge.sha_hex(id)}"
+    ciforge.exists("$dir/manifest.json") && ciforge.exists("$dir/config.json")
+}
+
+pub fn keep_base(id: str, cache: str, b: Base) needs { std.sys.Fs } fails { ciforge.Error } {
+    let dir = "$cache/bases/${ciforge.sha_hex(id)}"
+    ciforge.mkdirs(dir)?
+    ciforge.write_atomic("$dir/config.json", "b", std.bytes.of_str(b.config))?
+    ciforge.write_atomic("$dir/manifest.json", "b", std.bytes.of_str(b.manifest))?
+}
+
 pub fn base(name: str, id: str, arch: str, cache: str) -> Base needs { std.sys.Fs, std.sys.Process } fails { ciforge.Error } {
     let short = ciforge.sha_hex(id)
     let dir = "$cache/bases/$short"
@@ -62,7 +76,6 @@ pub fn base(name: str, id: str, arch: str, cache: str) -> Base needs { std.sys.F
     }
     let tmp = "$cache/tmp/base-$short"
     ciforge.mkdirs(tmp)?
-    ciforge.mkdirs(dir)?
     let saved = ciforge.run(["docker", "save", "-o", "$tmp/base.tar", "$name"], "")?
     if !ciforge.succeeded(saved) { fail ciforge.Error { what: "cannot read base image $name:\n${saved.stderr.trim()}" } }
     let un = ciforge.run(["tar", "-xf", "$tmp/base.tar", "-C", "$tmp"], "")?
@@ -77,17 +90,17 @@ pub fn base(name: str, id: str, arch: str, cache: str) -> Base needs { std.sys.F
         if d.is_empty() { fail ciforge.Error { what: "base image $name has no linux/$arch version" } }
         let m = blob(tmp, d)?
         let cfg = blob(tmp, std.json.Cursor.new(m).field("config")?.field("digest")?.as_str()?)?
-        ciforge.write_atomic("$dir/config.json", "b", std.bytes.of_str(cfg))?
-        ciforge.write_atomic("$dir/manifest.json", "b", std.bytes.of_str(m))?
+        let b = Base { manifest: m, config: cfg }
+        keep_base(id, cache, b)?
         let _ = try { std.sys.Fs.remove_tree(tmp)? } catch { std.sys.IoError { .. } => () }
-        Base { manifest: m, config: cfg }
+        b
     } catch {
         std.json.Bad { .. } => fail json_bad("bad JSON in $name"),
         ciforge.Error { what } => fail ciforge.Error { what },
     }
 }
 
-pub struct Settings { pub cmd: Vec<str>, pub env: Vec<str>, pub user: str }
+pub struct Settings { pub cmd: Vec<str>, pub env: Vec<str>, pub user: str, pub dir: str = "/app" }
 
 /// The base config with our start command, env, user and layer digests put in.
 pub fn new_config(base: str, s: Settings, layers: Vec<Layer>) -> str fails { std.json.Bad } {
@@ -123,7 +136,7 @@ pub fn new_config(base: str, s: Settings, layers: Vec<Layer>) -> str fails { std
         env.push(e.clone())
     }
     if !s.user.is_empty() { out.push("\"User\":${quote(s.user)},") }
-    out.push("\"Env\":${quote_list(env)},\"Cmd\":${quote_list(s.cmd)},\"WorkingDir\":\"/app\"},")
+    out.push("\"Env\":${quote_list(env)},\"Cmd\":${quote_list(s.cmd)},\"WorkingDir\":${quote(s.dir)}},")
     out.push("\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[")
     let ids = top.field("rootfs")?.field("diff_ids")?
     let first = true

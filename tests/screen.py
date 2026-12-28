@@ -24,6 +24,7 @@ def feed(text):
             n = t[2:-1]
             if t[-1] == "A": y = max(0, y - int(n or 1))
             elif t[-1] == "K": lines[y] = lines[y][:x]
+            elif t[-1] == "J": del lines[y + 1:]; lines[y] = lines[y][:x]
         else:
             lines[y] = lines[y][:x].ljust(x) + t + lines[y][x + len(t):]
             x += len(t)

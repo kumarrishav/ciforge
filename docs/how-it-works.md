@@ -17,7 +17,7 @@ project files + ciforge.toml
 ## Cache keys
 
 A step's key is a SHA-256 hash of its command, the paths, modes and contents of its input files, the dependency install it
-uses, its environment, the worker image's id, and the keys of the steps it needs. If a passing result with that key is
+uses, its environment, the versions of the tools or the worker image's id, and the keys of the steps it needs. If a passing result with that key is
 stored, the step is skipped. Failures are never stored.
 
 Files come from `git ls-files`: tracked and new files, minus ignored ones. Outside Git, every file counts.

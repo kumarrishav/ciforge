@@ -14,9 +14,26 @@ pub struct StepCfg {
     pub enabled: bool = true
     /// `if`; empty means always.
     pub cond: str = ""
+    /// Commands around `run`; `always` runs however the step ended.
+    pub pre: str = ""
+    pub post: str = ""
+    pub always: str = ""
+    /// Files and folders a tool speeds itself up with, kept between runs.
+    pub cache: Vec<str> = []
+}
+
+/// The `[cache]` table: a cache shared between machines. See store.blood.
+pub struct CacheCfg {
+    pub folder: str = ""
+    pub get: str = ""
+    pub put: str = ""
+    pub cond: str = ""
+    pub put_cond: str = ""
 }
 
 pub struct ImageCfg {
+    /// Whether ciforge.toml has an [image] table.
+    pub asked: bool = false
     pub enabled: bool = true
     pub cond: str = ""
     pub name: str = ""
@@ -27,6 +44,8 @@ pub struct ImageCfg {
     pub run: str = ""
     pub dockerfile: str = "Dockerfile"
     pub include: Vec<str> = []
+    /// Folder of the workspace package to start; empty = the root.
+    pub package: str = ""
     pub cmd: Vec<str> = []
     pub env: Vec<str> = []
     pub user: str = ""
@@ -61,6 +80,7 @@ pub struct Config {
     pub install: StepCfg
     pub steps: Vec<StepCfg> = []
     pub image: ImageCfg
+    pub cache: CacheCfg = CacheCfg {}
 }
 
 priv fn bad(what: str) -> ciforge.Error { ciforge.Error { what: "ciforge.toml: $what" } }
@@ -144,6 +164,9 @@ priv fn step(name: str, v: toml.Value) -> StepCfg fails { ciforge.Error } {
         let (k, val) = e
         let p = "$at.$k"
         if k == "run" { s.run = .Some(text(val, p)?) }
+        else if k == "pre_run" { s.pre = text(val, p)? }
+        else if k == "post_run" { s.post = text(val, p)? }
+        else if k == "always" { s.always = text(val, p)? }
         else if k == "needs" && name != "install" { s.needs = .Some(texts(val, p)?) }
         else if k == "inputs" { s.inputs = texts(val, p)? }
         else if k == "outputs" && name != "install" { s.outputs = .Some(folders(texts(val, p)?, p)?) }
@@ -152,14 +175,40 @@ priv fn step(name: str, v: toml.Value) -> StepCfg fails { ciforge.Error } {
         else if k == "timeout" { s.timeout = count(val, p)? }
         else if k == "enabled" && name != "install" { s.enabled = boolean(val, p)? }
         else if k == "if" && name != "install" { s.cond = condition(val, p)? }
+        else if k == "cache" && name != "install" { s.cache = folders(texts(val, p)?, p)? }
         else { fail bad("unknown setting `$p`") }
     }
     s
 }
 
+priv fn shared(v: toml.Value) -> CacheCfg fails { ciforge.Error } {
+    let c = CacheCfg {}
+    for e in entries(v, "cache")? {
+        let (k, val) = e
+        let p = "cache.$k"
+        if k == "folder" { c.folder = text(val, p)? }
+        else if k == "get" { c.get = text(val, p)? }
+        else if k == "put" { c.put = text(val, p)? }
+        else if k == "if" { c.cond = condition_only(val, p)? }
+        else if k == "put_if" { c.put_cond = condition_only(val, p)? }
+        else { fail bad("unknown setting `$p`") }
+    }
+    if c.folder.is_empty() == c.get.is_empty() { fail bad("[cache] needs either `folder`, or `get` and usually `put`") }
+    if !c.folder.is_empty() && !c.put.is_empty() { fail bad("`cache.put` goes with `cache.get`, not with `cache.folder`") }
+    if c.folder == "." || c.folder == "/" || c.folder == "~" { fail bad("`cache.folder` needs a folder of its own") }
+    c
+}
+
 priv fn condition(v: toml.Value, at: str) -> str fails { ciforge.Error } {
     let t = text(v, at)?
     try { let _ = ciforge.cond.test_if(t, [])?; t } catch { ciforge.Error { what } => fail bad("`$at`: $what") }
+}
+
+/// For places where no step has run yet, or all have.
+priv fn condition_only(v: toml.Value, at: str) -> str fails { ciforge.Error } {
+    let t = condition(v, at)?
+    if !ciforge.cond.steps_in(t).is_empty() { fail bad("`$at`: steps.NAME only works in a step's `if`") }
+    t
 }
 
 priv fn image(v: toml.Value) -> ImageCfg fails { ciforge.Error } {
@@ -168,13 +217,14 @@ priv fn image(v: toml.Value) -> ImageCfg fails { ciforge.Error } {
         let (k, val) = e
         let p = "image.$k"
         if k == "enabled" { c.enabled = boolean(val, p)? }
-        else if k == "if" { c.cond = condition(val, p)? }
+        else if k == "if" { c.cond = condition_only(val, p)? }
         else if k == "name" { c.name = text(val, p)? }
         else if k == "base" { c.base = text(val, p)? }
         else if k == "builder" { c.builder = text(val, p)? }
         else if k == "run" { c.run = text(val, p)? }
         else if k == "dockerfile" { c.dockerfile = text(val, p)? }
         else if k == "include" { c.include = texts(val, p)? }
+        else if k == "package" { c.package = folders([text(val, p)?], p)?[0].clone() }
         else if k == "cmd" { c.cmd = texts(val, p)? }
         else if k == "env" { c.env = env_table(val, p)? }
         else if k == "user" { c.user = text(val, p)? }
@@ -192,17 +242,19 @@ priv fn image(v: toml.Value) -> ImageCfg fails { ciforge.Error } {
 /// Fills in the images that depend on what kind of project this is.
 /// `fallback` is the worker to use when the project names none: `"host"`, an image, or empty
 /// for the standard image.
-pub fn Config.settle(mut c: Config, pm: str, java: u64, fallback: str) {
+/// `version` is the Java or Node version the project asks for; 0 = none.
+pub fn Config.settle(mut c: Config, pm: str, version: u64, fallback: str) {
     if c.worker_image.is_empty() { c.worker_image = fallback.clone() }
     // the standard image still sets steps up and installs what goes into the final image
     if c.worker_image == "host" { c.host = true; c.worker_image = "" }
     if pm == "maven" {
-        if c.worker_image.is_empty() { c.worker_image = "maven:3.9-eclipse-temurin-$java" }
-        if c.image.base.is_empty() { c.image.base = "eclipse-temurin:$java-jre" }
+        if c.worker_image.is_empty() { c.worker_image = "maven:3.9-eclipse-temurin-$version" }
+        if c.image.base.is_empty() { c.image.base = "eclipse-temurin:$version-jre" }
         if c.image.user.is_empty() { c.image.user = "1000:1000" }
     } else {
-        if c.worker_image.is_empty() { c.worker_image = "node:22-slim" }
-        if c.image.base.is_empty() { c.image.base = "node:22-slim" }
+        let node = "node:${if version == 0 { 22 } else { version }}-slim"
+        if c.worker_image.is_empty() { c.worker_image = node.clone() }
+        if c.image.base.is_empty() { c.image.base = node }
         if c.image.user.is_empty() && c.image.base.starts_with("node:") { c.image.user = "node" }
         // first, so the project's own NODE_ENV wins
         let env: Vec<str> = ["NODE_ENV=production"]
@@ -255,8 +307,11 @@ pub fn parse(src: str) -> Config fails { ciforge.Error } {
             c.env = env_table(val, "env")?
         } else if k == "install" {
             c.install = step("install", val)?
+        } else if k == "cache" {
+            c.cache = shared(val)?
         } else if k == "image" {
             c.image = image(val)?
+            c.image.asked = true
         } else if k == "step" {
             for s in entries(val, "step")? {
                 let (name, sv) = s
@@ -307,5 +362,13 @@ test "outputs" {
     assert std.text.join(c.steps[0].outputs.clone() ?? [], " ") == "src/gen a.txt"
     for no in ["*.js", "../x", "/tmp/x", "/**"] {
         assert try { let _ = parse("[step.a]\noutputs = [\"$no\"]\n")?; false } catch { ciforge.Error { .. } => true }
+    }
+}
+
+test "shared cache" {
+    assert parse("[cache]\nfolder = \".ci\"\n")?.cache.folder == ".ci"
+    assert parse("[cache]\nget = \"a\"\nput = \"b\"\nput_if = \"branch == 'main'\"\n")?.cache.put == "b"
+    for no in ["", "folder = \"a\"\nget = \"b\"\n", "put = \"b\"\n", "folder = \"/\"\n", "folder = \"a\"\nput = \"b\"\n", "folder = \"a\"\nif = \"x\"\n"] {
+        assert try { let _ = parse("[cache]\n$no")?; false } catch { ciforge.Error { .. } => true }
     }
 }

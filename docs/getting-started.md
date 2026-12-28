@@ -7,7 +7,7 @@ Install ciforge as described in the [README](../README.md#install), and make sur
 Your project needs:
 
 - a committed `package-lock.json`, `npm-shrinkwrap.json` or `pnpm-lock.yaml`
-- a `start` script or a `main` entry, so the image knows how to start
+- a `start` script or a `main` entry, so the image knows how to start. Without one, ciforge runs the steps and makes no image
 - any of the scripts `lint`, `test` and `build`; missing ones are skipped
 
 | Step | npm | pnpm | Waits for |
@@ -17,7 +17,31 @@ Your project needs:
 | prod-deps | install with `--omit=dev` | install with `--prod` | install |
 | image | writes layers, then `docker load` | same | all of the above |
 
+Put the Node.js version in `.nvmrc` or `.node-version`, such as `22`. The image then uses it, and ciforge warns if your machine
+has another one.
+
+`npm ci` also runs a project's own `prepare` script. ciforge leaves it out where it can't work: in `prod-deps` when it uses a
+development tool such as husky, and in `install` when it only builds the project, which `build` does.
+
 For pnpm, set `packageManager` in `package.json` so every run uses the same pnpm version.
+
+### Workspaces
+
+npm and pnpm workspaces work without settings. If the root `package.json` has no `lint`, `test` or `build` script, ciforge runs it
+in every package that has one. To ship one of several apps, name its folder:
+
+```toml
+[image]
+package = "apps/api"
+```
+
+The image then starts that package with its own `start` script, and holds only the production packages it needs. All packages'
+source files are included, because packages find each other through links. Use `include` to choose fewer.
+
+npm builds packages in the order `workspaces` lists them, so list shared packages first. pnpm works out the order itself. A change in
+any package reruns the step for all of them; to avoid that, make a step per package with its own `inputs`.
+
+### Tests that need the build
 
 If tests need the build output, say so:
 
@@ -246,8 +270,8 @@ The image is built for your machine's processor. A Mac with Apple Silicon makes 
 
 ## Run it in CI
 
-There is no ciforge server. Call `ciforge` from your existing CI, ideally on a self-hosted runner. Hosted runners start
-with an empty cache every time, which removes most of the benefit. ciforge exits with 0 when everything passed, 1 when a
+There is no ciforge server. Call `ciforge` from your existing CI. Hosted runners start empty every time, so there
+[share results between machines](caching.md#share-results-between-machines). A self-hosted runner keeps its own cache. ciforge exits with 0 when everything passed, 1 when a
 step failed, and 2 when it couldn't run.
 
 For example, GitHub Actions with a self-hosted Ubuntu runner that has Docker and ciforge installed:
@@ -270,22 +294,40 @@ Steps use the tools installed on that machine. See
 
 ## Reading the output
 
+Every line appears as soon as a step prints it, with your local time and the step it came from:
+
+```console
+14:03:10 [lint]  ▸ npm run lint
+14:03:10 [build] ▸ npm run build
+14:03:12 [build] compiled 42 files
+14:03:12 [lint]  src/app.ts: no problems
+14:03:12 [lint]  ✓ 2.1s
+14:03:13 [build] ✓ 3.0s
+
+  ✓ test         cached
+  ✓ lint         2.1s
+  ✓ build        3.0s
+```
+
+Steps run at the same time, so their lines mix. Each step has its own color, and `▸` marks the command it runs. In a terminal,
+the table with the state of each step stays at the bottom while output scrolls above it. In CI, in pipes and in files, it's
+printed at the end.
+
 | Mark | Meaning |
 |---|---|
 | ✓ | Passed. Grey with `cached` means nothing changed, so it didn't run |
 | ⠸ | Running, with its time so far |
 | ○ | Waiting for another step or a free slot |
 | ✗ | Failed |
-| - | Skipped, because something before it failed |
+| - | Skipped, because something before it failed or its `if` is false |
 
-Failed steps are explained at the end: the command, then its output. In a terminal that is the last 60 lines and the path
-of the full log. Every step's latest log is kept in `~/.cache/ciforge/logs`, readable only by you. `-v` prints the output
-of steps that pass as well.
+Failed steps are repeated at the end: the command, then its last 60 lines without other steps in between. Every step's latest
+log is kept complete in `~/.cache/ciforge/logs`, readable only by you.
 
-In CI, in pipes and in files, ciforge prints one line when a step ends and shows failed logs in full. If nothing ends for
-30 seconds, it says what is still running.
+`-q` leaves out the output of steps that pass, and `-v` adds timing details. If nothing happens for 30 seconds, ciforge says
+what is still running. Some programs hold their output back when it doesn't go to a terminal; their lines arrive late, in groups.
 
-Color follows the terminal. `NO_COLOR=1` turns it off and `FORCE_COLOR=1` turns it on.
+Color follows the terminal, and is on in GitHub Actions. `NO_COLOR=1` turns it off and `FORCE_COLOR=1` turns it on.
 
 ## Common problems
 

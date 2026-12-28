@@ -92,6 +92,24 @@ pub fn run(argv: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Process }
     }
 }
 
+/// Like `run`, but both streams also go to `file` as they come, for `ui.Screen.follow`.
+pub fn run_streamed(argv: Vec<str>, cwd: str, env: Option<Vec<str>>, file: str) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let a: Vec<str> = ["sh", "-c", "exec \"$$@\" > \"$$0\" 2>&1", "$file"]
+    for x in argv { a.push(x.clone()) }
+    let cmd = command(a)
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    let o = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail Error { what: "cannot start `${argv[0]}`; is it installed?" }
+    }
+    let all = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(file, mut all)? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { .. } => () }
+    // what `sh` itself had to say comes last
+    o.stdout = "${std.bytes.Bytes.into_str_lossy(move all)}${o.stdout}${o.stderr}"
+    o
+}
+
 pub fn succeeded(o: std.sys.Output) -> bool {
     match o.status {
         .Code { code } => code == 0,

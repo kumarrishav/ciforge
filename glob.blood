@@ -10,6 +10,13 @@ pub fn matches(pattern: str, path: str) -> bool {
     go(p, 0, path, 0)
 }
 
+/// Like `matches`, but a pattern naming a directory matches only the directory.
+pub fn exact(pattern: str, path: str) -> bool {
+    let p = if pattern.starts_with("./") { pattern[2..].clone() } else { pattern.clone() }
+    if p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    go(p, 0, path, 0)
+}
+
 /// Later `!pattern` entries take files back out.
 pub fn any(patterns: Vec<str>, path: str) -> bool {
     let hit = false

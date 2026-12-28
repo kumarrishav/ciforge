@@ -16,7 +16,8 @@ options:
   --tag TAG      image tag, instead of `latest`
   --jobs N       steps to run at once (default: from Docker's CPUs and memory)
   --no-cache     run every step even if nothing changed
-  -v             show output of steps that pass
+  -q             show only when steps end, and the output of failed ones
+  -v             show more timing details
 
 Steps come from package.json or pom.xml. Override them in ciforge.toml.
 "#
@@ -29,6 +30,7 @@ priv struct Opts {
     jobs: u64 = 0
     no_cache: bool = false
     verbose: bool = false
+    quiet: bool = false
     steps: Vec<str> = []
 }
 
@@ -53,6 +55,7 @@ priv fn parse_args(args: Vec<str>) -> Opts fails { Error } {
         else if a == "--push" { o.push = true }
         else if a == "--no-cache" { o.no_cache = true }
         else if a == "-v" || a == "--verbose" { o.verbose = true }
+        else if a == "-q" || a == "--quiet" { o.quiet = true }
         else if a == "-h" || a == "--help" { o.cmd = "help" }
         else if a == "--version" { o.cmd = "version" }
         else if a.starts_with("-") { fail Error { what: "unknown option $a" } }
@@ -100,27 +103,50 @@ priv fn image_name(pkg: str) -> str {
 /// the Linux machine.
 priv fn machine_root() -> str needs { std.sys.Env } { std.sys.Env.var("CIFORGE_HOST_ROOT") ?? "/" }
 
-/// Prints path, size and time of each tool, so that an upgrade reruns steps.
+/// Prints the version of each tool (`v:node`), or a hash of its file (`h:protoc`). Nothing about
+/// where it is or when it was installed, so that machines with the same tools share results.
+/// Answers are remembered in folder $1 until the file changes.
 priv const TOOL_FACTS: str = r#"
+d=$1; shift; mkdir -p "$d"
+sum() { if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi | cut -c1-64; }
+version() {
+  case $1 in
+    node) node -p 'process.version + " " + process.arch';;
+    java) if [ -n "${JAVA_HOME:-}" ]; then "$JAVA_HOME/bin/java" -version 2>&1; else java -version 2>&1; fi;;
+    mvn) mvn --version 2>/dev/null | head -1;;
+    *) "$1" --version;;
+  esac
+}
 for t; do
+  how=${t%%:*} t=${t#*:}
   p=$(command -v -- "$t") || { echo "$t"; exit 1; }
-  f=$(readlink -f "$p"); echo "$t $f"; stat -Lc '%s %Y' "$f" 2>/dev/null || stat -Lf '%z %m' "$f"
+  f=$(readlink -f "$p") keep=1
+  case $p:$f in
+    # stands in for a version chosen by package.json, which is part of the key anyway
+    *corepack*) how=h;;
+    # these pick a version each time they start
+    *shim*|*volta*|*asdf*|*mise*|/usr/bin/java:/usr/bin/java) [ $how = h ] || keep=;;
+  esac
+  id=$(echo "$how $p $f ${JAVA_HOME:-} $(stat -Lc '%s %Y' "$f" 2>/dev/null || stat -Lf '%z %m' "$f")" | cksum | tr ' ' -)
+  if [ -z "$keep" ] || [ ! -s "$d/$t-$id" ]; then
+    { if [ $how = h ]; then sum < "$f"; else version "$t"; fi; } > "$d/$t-$id.$$"; mv "$d/$t-$id.$$" "$d/$t-$id"
+  fi
+  echo "$t $(cat "$d/$t-$id")"
 done
-echo "java=${JAVA_HOME:-}"; [ -z "${JAVA_HOME:-}" ] || ls -lnL "$JAVA_HOME/bin/java"
-cat /etc/os-release 2>/dev/null || uname -srm
+if [ -r /etc/os-release ]; then . /etc/os-release; echo "$ID ${VERSION_ID:-} $(uname -m)"; else r=$(uname -r); echo "$(uname -sm) ${r%%.*}"; fi
 "#
 
-priv fn machine_facts(c: ciforge.config.Config, pm: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
-    let cmd: Vec<str> = ["sh", "-c", "$TOOL_FACTS", "tools"]
+priv fn machine_facts(c: ciforge.config.Config, pm: str, root: str, cache: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let cmd: Vec<str> = ["sh", "-c", "$TOOL_FACTS", "tools", "$cache/tools"]
     if pm == "maven" {
-        cmd.push("java")
+        cmd.push("v:java")
         // a project with its own Maven wrapper doesn't need `mvn`
         let own = false
         for s in c.steps { if s.name == "verify" && s.run is .Some(r) { own = !r.contains("mvn ") } }
-        if !own { cmd.push("mvn") }
-    } else { cmd.push("node"); cmd.push("$pm") }
-    for t in c.tools { cmd.push(t.clone()) }
-    let r = run(cmd, "")?
+        if !own { cmd.push("v:mvn") }
+    } else { cmd.push("v:node"); cmd.push("v:$pm") }
+    for t in c.tools { cmd.push("h:$t") }
+    let r = run(cmd, root)?
     if !succeeded(r) {
         let lines = r.stdout.trim().split("\n")
         fail Error { what: "`${lines[lines.len() - 1]}` isn't installed on this machine, or isn't in PATH. Install it, or run steps in a container with `[worker] image = \"${c.worker_image}\"`" }
@@ -128,14 +154,27 @@ priv fn machine_facts(c: ciforge.config.Config, pm: str) -> str needs { std.sys.
     r.stdout.clone()
 }
 
+/// What differs between the Node that builds, the one the project asks for and the image's.
+priv fn node_mismatch(facts: str, wanted: u64, base: str) -> str {
+    let have: u64 = if facts.starts_with("node ") { ciforge.project.node_major(facts.split(" ")[1].clone()) } else { 0 }
+    if have == 0 { return "" }
+    if wanted > 0 && wanted != have { return "this project asks for Node $wanted, but this machine has Node $have" }
+    if !base.starts_with("node:") { return "" }
+    let ships = ciforge.project.node_major(base.replace("node:", "").split("-")[0].clone())
+    if ships == 0 || ships == have { return "" }
+    "steps use Node $have, but the image has Node $ships. Put the version you want in .nvmrc"
+}
+
 /// The values `if` may use, for the names that the project uses.
 priv fn known_values(c: ciforge.config.Config, root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
     let names = ciforge.cond.names(c.image.cond)
+    for t in [c.cache.cond.clone(), c.cache.put_cond.clone()] { for n in ciforge.cond.names(t) { if !names.contains(n) { names.push(n.clone()) } } }
     for s in c.steps { for n in ciforge.cond.names(s.cond) { if !names.contains(n) { names.push(n.clone()) } } }
     let out: Vec<str> = []
     for n in names {
         if n == "os" { out.push("os=${if exists("/proc/version") { "linux" } else { "mac" }}") }
         else if n == "branch" || n == "tag" { out.push("$n=${git_name(root, n == "tag")?}") }
+        else if n.starts_with("steps.") { continue }
         else if std.sys.Env.var(n[4..n.len()].clone()) is .Some(v) { out.push("$n=$v") }
     }
     out
@@ -153,6 +192,92 @@ priv fn git_name(root: str, tag: bool) -> str needs { std.sys.Env, std.sys.Proce
     let cmd: Vec<str> = if tag { ["git", "describe", "--tags", "--exact-match"] } else { ["git", "symbolic-ref", "--short", "-q", "HEAD"] }
     let o = run(cmd, root)?
     if succeeded(o) { o.stdout.trim().clone() } else { "" }
+}
+
+/// The shared cache, if there is one and its `if` is true.
+priv fn open_store(c: ciforge.config.Config, root: str, cache: str, run_tag: str) -> Option<ciforge.store.Store> needs { std.sys.Env } fails { Error } {
+    let k = c.cache.clone()
+    if k.folder.is_empty() && k.get.is_empty() { return .None }
+    let known = ciforge.cond.Values.of(c.known, c.env, c.pass_env)
+    if !k.cond.is_empty() && !ciforge.cond.later(k.cond, known, [])? { return .None }
+    let folder = k.folder.clone()
+    if folder.starts_with("~/") { folder = "${std.sys.Env.var("HOME") ?? fail Error { what: "HOME is not set, so [cache] folder can't start with ~" }}${folder[1..].clone()}" }
+    else if !folder.is_empty() && !folder.starts_with("/") { folder = "$root/$folder" }
+    .Some(ciforge.store.Store { folder, get: k.get.clone(), put: k.put.clone(), root: root.clone(), cache: cache.clone(), run_tag: run_tag.clone() })
+}
+
+priv fn may_put(c: ciforge.config.Config) -> bool fails { Error } {
+    if c.cache.folder.is_empty() && c.cache.put.is_empty() { return false }
+    c.cache.put_cond.is_empty() || ciforge.cond.later(c.cache.put_cond, ciforge.cond.Values.of(c.known, c.env, c.pass_env), [])?
+}
+
+/// Which steps have to be looked at: those asked for, and what the ones that run need.
+priv fn needed(plan: ciforge.plan.Plan, hits: Vec<Option<ciforge.engine.Entry>>, asked: Vec<bool>, named: bool) -> (Vec<bool>, bool) {
+    let n = plan.steps.len()
+    let wanted = asked.clone()
+    let misses = false
+    for back in 0..n {
+        let i = n - 1 - back
+        let runs = wanted[i] && hits[i].is_none()
+        // an install is only worth checking when something that uses it runs
+        if plan.steps[i].kind == ciforge.plan.Kind.Install && !named {
+            let used = false
+            for j in 0..n { if wanted[j] && hits[j].is_none() && plan.steps[j].needs.contains(i) { used = true } }
+            wanted[i] = used
+            runs = used
+        }
+        if runs {
+            misses = true
+            for d in plan.steps[i].needs { wanted[d] = true }
+        }
+    }
+    (wanted, misses)
+}
+
+/// Asks the shared cache for results this machine doesn't have. Archives come later, and only if
+/// a step that runs needs them.
+priv fn ask_store(s: ciforge.store.Store, plan: ciforge.plan.Plan, mut hits: Vec<Option<ciforge.engine.Entry>>, wanted: Vec<bool>) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let at: Vec<u64> = []
+    let keys: Vec<str> = []
+    for i in 0..hits.len() {
+        if wanted[i] && hits[i].is_none() && plan.steps[i].kind == ciforge.plan.Kind.Script && !plan.steps[i].watches { at.push(i); keys.push("steps/${plan.steps[i].key}") }
+    }
+    let found = std.tasks.par_map_dynamic(keys, 1) { k => s.read(k) }
+    let trouble = ""
+    for j in 0..at.len() {
+        let (got, text) = found[j].clone()
+        if got == ciforge.store.Got.Hit {
+            let e = try { Option.Some(std.json.decode<ciforge.engine.Entry>(text)?) } catch { std.json.Bad { .. } => Option<ciforge.engine.Entry>.None }
+            if e is .Some(x) { if x.skipped.is_empty() { hits[at[j]] = .Some(x) } }
+        }
+        else if got == ciforge.store.Got.Late { trouble = "the shared cache took too long to answer, so this run goes on without it" }
+        else if got == ciforge.store.Got.Broken { trouble = "`cache.get` can't run, so this run goes on without the shared cache: $text" }
+    }
+    trouble
+}
+
+/// Gets the archives that steps about to run need. Returns those that couldn't be had; their steps
+/// are no longer hits.
+priv fn fetch_blobs(s: Option<ciforge.store.Store>, cache: str, plan: ciforge.plan.Plan, mut hits: Vec<Option<ciforge.engine.Entry>>, wanted: Vec<bool>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let want: Vec<str> = []
+    for i in 0..hits.len() {
+        if !wanted[i] || hits[i].is_some() { continue }
+        for d in plan.steps[i].needs {
+            if hits[d] is .Some(e) { for l in e.layers { if !want.contains(l.gz) && !exists("$cache/blobs/${l.gz}") { want.push(l.gz.clone()) } } }
+        }
+    }
+    let gone: Vec<str> = []
+    if want.is_empty() { return gone }
+    if s is .Some(store) {
+        let ok = std.tasks.par_map_dynamic(want, 1) { b => store.blob(b) }
+        for i in 0..want.len() { if !ok[i] { gone.push(want[i].clone()) } }
+    } else { gone = want }
+    for i in 0..hits.len() {
+        let lost = false
+        if hits[i] is .Some(e) { for l in e.layers { if gone.contains(l.gz) { lost = true } } }
+        if lost { hits[i] = .None }
+    }
+    gone
 }
 
 priv fn private_dir(path: str) needs { std.sys.Fs } fails { Error } {
@@ -210,8 +335,13 @@ priv fn show_plan(plan: ciforge.plan.Plan, c: ciforge.config.Config, tags: Vec<s
         for n in s.needs { after.push(plan.steps[n].name.clone()) }
         out.push("  ${pad(s.name, 12)} ${s.cmd}\n")
         if !after.is_empty() { out.push("  ${pad("", 12)}   after ${std.text.join(after, ", ")}\n") }
+        for part in [("pre_run", s.pre.clone()), ("post_run", s.post.clone()), ("always", s.always.clone())] {
+            let (name, cmd) = part
+            if !cmd.is_empty() { out.push("  ${pad("", 12)}   $name: ${ciforge.env.brief(cmd)}\n") }
+        }
         if !s.skip.is_empty() { out.push("  ${pad("", 12)}   skipped: ${s.skip}\n") }
         if !s.cond.is_empty() { out.push("  ${pad("", 12)}   only if ${s.cond}\n") }
+        for k in s.kept { out.push("  ${pad("", 12)}   keeps ${k[(k.find(" ") ?? 0) + 1..].clone()} for next time\n") }
         if !s.pass_env.is_empty() { out.push("  ${pad("", 12)}   takes from your shell: ${std.text.join(s.pass_env, ", ")}\n") }
         if s.collect == "prod" && c.host { out.push("  ${pad("", 12)}   in ${c.worker_image}, because the image needs Linux packages\n") }
         if s.collect == "all" { out.push("  ${pad("", 12)}   keeps every file it writes\n") }
@@ -224,6 +354,8 @@ priv fn show_plan(plan: ciforge.plan.Plan, c: ciforge.config.Config, tags: Vec<s
             }
         }
     }
+    if !c.cache.folder.is_empty() { out.push("\nresults are shared through ${c.cache.folder}\n") }
+    if !c.cache.get.is_empty() { out.push("\nresults are shared through: ${c.cache.get}\n") }
     std.sys.Stdio.write_out(out) ?? ()
 }
 
@@ -236,7 +368,7 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
         stop(root, cache, true)?
         // `worker` stays: it lists other projects' workers, for `prune`
         // only folders ciforge made: CIFORGE_CACHE might point somewhere shared
-        for d in ["src", "blobs", "steps", "tmp", "bases", "logs", "native"] {
+        for d in ["src", "blobs", "steps", "tmp", "bases", "logs", "live", "native", "tools"] {
             let _ = try { std.sys.Fs.remove_tree("$cache/$d")? } catch { std.sys.IoError { .. } => () }
         }
         return 0
@@ -251,15 +383,26 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     let c = ciforge.config.parse(read_opt("$root/ciforge.toml") ?? "")?
     let p = ciforge.project.open(root, c)?
     let fallback = std.sys.Env.var("CIFORGE_WORKER_IMAGE") ?? "host"
-    c.settle(p.pm, p.java, fallback)
+    c.settle(p.pm, if p.pm == "maven" { p.java } else { p.node }, fallback)
     // an [install] table means nothing to Maven
     if p.pm == "maven" { c.install.pass_env = [] }
     for w in ciforge.env.expand(mut c) { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} $w") }
     c.known = known_values(c, root)?
     let image_off = ciforge.plan.image_off(c)?
     let tags = image_tags(c, p, o)
-    let start = if c.image.cmd.is_empty() { ciforge.plan.start_cmd(p) } else { c.image.cmd.clone() }
+    let start = if c.image.cmd.is_empty() { ciforge.plan.start_cmd(p, c.image.package) } else { c.image.cmd.clone() }
+    if !c.image.package.is_empty() {
+        let found = false
+        for k in p.packages { if k.dir == c.image.package { found = true } }
+        if !found { fail Error { what: "[image] package: `${c.image.package}` isn't a package of this workspace" } }
+    }
     let makes_image = c.image.enabled && !image_off && (o.cmd == "plan" || o.steps.is_empty() || o.steps.contains("image"))
+    if makes_image && c.image.builder == "native" && start.is_empty() && !c.image.asked && !o.push && o.tag.is_empty() && !o.steps.contains("image") {
+        // a library or a website: nothing to start, so nothing to ship unless asked
+        c.image.enabled = false
+        makes_image = false
+        std.sys.Stdio.eprintln(look.paint(.Grey, "no image: package.json has no `start` script. To make one, set ${if p.workspace { "`package`" } else { "`cmd`" }} in [image]"))
+    }
     if makes_image && c.image.builder == "native" && start.is_empty() {
         fail Error { what: "don't know how to start the app: add a `start` script to package.json, set `cmd` in [image], or turn the image off with `[image] enabled = false`" }
     }
@@ -286,7 +429,12 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
         }
     }
     let worker_id = if direct { "native " } else { infos[0].id.clone() }
-    if c.host { worker_id.push(machine_facts(c, p.pm)?) }
+    if c.host {
+        let facts = machine_facts(c, p.pm, p.root, cache)?
+        let odd = node_mismatch(facts, p.node, if makes_image && native { c.image.base.clone() } else { "" })
+        if !odd.is_empty() { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} $odd") }
+        worker_id.push(facts)
+    }
     let plan = ciforge.plan.make(p, c, ciforge.plan.Ids { worker: worker_id, base: if native { infos[1].id.clone() } else { "" }, linux: if direct { "linux ${infos[0].id}" } else { "" } })?
     let n = plan.steps.len()
 
@@ -300,7 +448,7 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
     let hits: Vec<Option<ciforge.engine.Entry>> = []
     for s in plan.steps {
         if !s.skip.is_empty() { hits.push(.Some(ciforge.engine.Entry { skipped: s.skip.clone() })); continue }
-        let e: Option<ciforge.engine.Entry> = if o.no_cache || s.kind == ciforge.plan.Kind.Install { .None } else { ciforge.engine.load_entry(cache, s.key) }
+        let e: Option<ciforge.engine.Entry> = if o.no_cache || s.watches || s.kind == ciforge.plan.Kind.Install { .None } else { ciforge.engine.load_entry(cache, s.key) }
         if s.kind == ciforge.plan.Kind.Image {
             let same = false
             if e is .Some(x) { same = x.ids.contains(infos[2].id) }
@@ -308,21 +456,44 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
         }
         hits.push(e)
     }
-    let wanted = asked.clone()
-    let misses = false
-    for back in 0..n {
-        let i = n - 1 - back
-        let runs = wanted[i] && hits[i].is_none()
-        // an install is only worth checking when something that uses it runs
-        if plan.steps[i].kind == ciforge.plan.Kind.Install && o.steps.is_empty() {
-            let used = false
-            for j in 0..n { if wanted[j] && hits[j].is_none() && plan.steps[j].needs.contains(i) { used = true } }
-            wanted[i] = used
-            runs = used
+    let run_tag = "r${std.sys.Process.pid()}-$t0"
+    let store = open_store(c, p.root, cache, run_tag)?
+    let named = !o.steps.is_empty()
+    ciforge.engine.settle(plan, mut hits)
+    let (wanted, misses) = needed(plan, hits, asked, named)
+    let from_store: u64 = 0
+    let gone: Vec<str> = []
+    if misses {
+        for d in ["blobs", "steps", "tmp"] { mkdirs("$cache/$d")? }
+        if store is .Some(st) {
+            if !o.no_cache {
+                let before: u64 = 0
+                for h in hits { if h.is_some() { before += 1 } }
+                let trouble = ask_store(st, plan, mut hits, wanted)
+                for h in hits { if h.is_some() { from_store += 1 } }
+                from_store -= before
+                if !trouble.is_empty() {
+                    std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} $trouble")
+                    store = .None
+                }
+            }
         }
-        if runs {
-            misses = true
-            for d in plan.steps[i].needs { wanted[d] = true }
+        // each round can only turn hits into misses, so this ends
+        while true {
+            ciforge.engine.settle(plan, mut hits)
+            let (w, m) = needed(plan, hits, asked, named)
+            wanted = w
+            misses = m
+            let lost = fetch_blobs(store, cache, plan, mut hits, wanted)
+            if lost.is_empty() { break }
+            for l in lost { gone.push(l.clone()) }
+        }
+        // next time this machine knows by itself
+        for i in 0..n {
+            if hits[i] is .Some(e) {
+                let path = "$cache/steps/${plan.steps[i].key}"
+                if e.skipped.is_empty() && !exists(path) { write_atomic(path, run_tag, std.bytes.of_str(std.json.encode<ciforge.engine.Entry>(e)))? }
+            }
         }
     }
     let needs_worker = !direct
@@ -335,6 +506,7 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
         for d in ["src", "blobs", "steps", "tmp", "bases"] { mkdirs("$cache/$d")? }
         // logs can hold whatever a step printed, so they are for this user only
         private_dir("$cache/logs")?
+        private_dir("$cache/live")?
         private_dir("$cache/logs/$worker_name")?
         let ids = run(["id", "-u"], "")?
         owner = "${ids.stdout.trim()}:0"
@@ -349,21 +521,37 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
             worker.host_env = ["CIFORGE_PATH=${std.sys.Env.var("PATH") ?? ""}", "CIFORGE_JAVA_HOME=${std.sys.Env.var("JAVA_HOME") ?? ""}"]
         }
     }
+    let shelf = if place is .Some(pl) { ciforge.store.Shelf { dir: pl.dir.clone(), blobs: "$cache/blobs" } }
+        else { ciforge.store.Shelf { prefix: ["docker", "exec", "${worker.name}"], dir: "/w", blobs: "/host/blobs", owner: owner.clone() } }
     let ctx = ciforge.engine.Context {
         root: p.root.clone(), cache: cache.clone(), worker, owner, base_name: c.image.base.clone(), base_id: infos[1].id.clone(), arch: infos[1].arch.clone(),
-        tags: tags.clone(), settings: ciforge.image.Settings { cmd: start.clone(), env: c.image.env.clone(), user: c.image.user.clone() }, builder: c.image.builder.clone(),
-        run_tag: "r${std.sys.Process.pid()}-$t0", save: true, logs: "$cache/logs/${worker_name}", native: place,
+        tags: tags.clone(), settings: ciforge.image.Settings { cmd: start.clone(), env: c.image.env.clone(), user: c.image.user.clone(), dir: if c.image.package.is_empty() { "/app" } else { "/app/${c.image.package}" } }, builder: c.image.builder.clone(),
+        run_tag: "r${std.sys.Process.pid()}-$t0", save: true, logs: "$cache/logs/${worker_name}", native: place, store: store.clone(), shelf: shelf.clone(), fresh: o.no_cache,
+        put: store.is_some() && may_put(c)?, gone: gone.clone(),
     }
     let t1 = now_ms()
-    let r = ciforge.engine.run(ctx, p, plan, hits, wanted, look, o.verbose)
+    let r = ciforge.engine.run(ctx, p, plan, hits, wanted, look)
     let t2 = now_ms()
+    for s in r.untidy { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} `always` of step `$s` failed, so something may be left behind") }
     ciforge.prune.daily(cache, limits)
+    // steps that passed are worth keeping even if another one failed
+    if store is .Some(st) {
+        if may_put(c)? {
+            let t3 = now_ms()
+            let saved = st.save(shelf, r.saves, gone)
+            let count = r.stored + saved.count
+            let problem = if r.store_problem.is_empty() { saved.problem.clone() } else { r.store_problem.clone() }
+            if count > 0 { std.sys.Stdio.write_out("  ${look.paint(.Green, "✓")} ${pad("cache", 12)} stored $count${if o.verbose { ", waited ${show_ms(r.store_ms + now_ms() - t3)}" } else { "" }}\n") ?? () }
+            if !problem.is_empty() { std.sys.Stdio.eprintln("${look.paint(.Yellow, "warning")} cannot store results in the shared cache: $problem") }
+            st.trim(limits)
+        }
+    }
     if !r.ok {
         let out = ""
         for f in r.failures {
             out.push("\n${look.paint(.Red, "✗ ${f.name} failed")}  ${look.paint(.Grey, f.cmd)}\n")
             // a CI machine is gone afterwards, so there the whole log goes on screen
-            out.push(look.log(f.log, if look.live { 60 } else { 0 }))
+            out.push(look.log(f.log, if look.live || look.stream { 60 } else { 0 }))
             if look.live && !f.path.is_empty() { out.push("    ${look.paint(.Grey, "full log: ${f.path}")}\n") }
         }
         out.push("\n${look.paint(.Red, "✗ failed")} in ${show_ms(t2 - t0)}\n")
@@ -381,7 +569,7 @@ priv fn main_run(o: Opts, look: ciforge.ui.Look) -> u8 needs { ciforge.native.Cl
         }
     }
     let total = now_ms() - t0
-    std.sys.Stdio.write_out("\n${look.paint(.Green, "✓ passed")} in ${show_ms(total)}: ${r.ran} ran, ${r.cached} cached${if r.skipped.is_empty() { "" } else { ", ${r.skipped.len()} skipped" }}") ?? ()
+    std.sys.Stdio.write_out("\n${look.paint(.Green, "✓ passed")} in ${show_ms(total)}: ${r.ran} ran, ${r.cached} cached${if from_store > 0 { " ($from_store from the shared cache)" } else { "" }}${if r.skipped.is_empty() { "" } else { ", ${r.skipped.len()} skipped" }}") ?? ()
     if o.verbose { std.sys.Stdio.write_out(" (setup ${show_ms(t1 - t0)}, longest chain ${show_ms(r.critical_ms)}, jobs ${ctx.worker.jobs})") ?? () }
     if built { std.sys.Stdio.write_out("\n  image ${look.paint(.Bold, std.text.join(tags, ", "))}") ?? () }
     std.sys.Stdio.write_out("\n") ?? ()
@@ -394,7 +582,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
             let o = parse_args(std.os.args())?
             if o.cmd == "help" { std.sys.Stdio.write_out(HELP) ?? (); return 0 }
             if o.cmd == "version" { std.sys.Stdio.write_out("ciforge 0.1.0\n") ?? (); return 0 }
-            let look = ciforge.ui.Look.detect(o.verbose)
+            let look = ciforge.ui.Look.detect(o.quiet)
             main_run(o, look)?
         } catch {
             Error { what } => {
@@ -411,4 +599,11 @@ test "image names and tags" {
     let p = ciforge.project.Project { root: "/", name: "x", pm: "npm", lockfile: "l" }
     assert image_tags(c, p, Opts {})[0] == "localhost:5000/api:latest"
     assert image_tags(c, p, Opts { tag: "v1" })[0] == "localhost:5000/api:v1"
+}
+
+test "node mismatch" {
+    assert node_mismatch("node v24.1.0 arm64\n", 20, "").contains("asks for Node 20")
+    assert node_mismatch("node v24.1.0 arm64\n", 0, "node:22-slim").contains("image has Node 22")
+    assert node_mismatch("node v22.1.0 arm64\n", 22, "node:22-slim").is_empty()
+    assert node_mismatch("node v22.1.0 arm64\n", 0, "alpine").is_empty()
 }

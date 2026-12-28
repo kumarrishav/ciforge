@@ -9,6 +9,7 @@ namespace ciforge.worker
 priv const STEP_SCRIPT: str = r#"
 set -eu
 run=$1 tree=$2 deps=$3 key=$4 collect=$5 limit=$6 nout=$7 owner=$8; shift 8
+kept=${CIFORGE_KEPT:-}; unset CIFORGE_KEPT
 die() { echo "ciforge: $*" >&2; exit 97; }
 umask 022
 uid=1000 host=
@@ -50,6 +51,13 @@ if [ -n "$deps" ]; then
 fi
 case $collect in deps|prod) cache=rw;; *) cache=${CIFORGE_CACHE_MODE:-ro};; esac
 chown "$uid:$uid" "$R/up" "$R/tmp" /w/cache
+# what a tool kept from last time starts out as if this step had written it
+[ -z "$kept" ] || while read -r id path; do
+  used "kept-$id"
+  [ -e "/w/kept/$id/x" ] || continue
+  setpriv --reuid "$uid" --regid "$uid" --clear-groups mkdir -p "$R/up/$(dirname "$path")"
+  cp -a "/w/kept/$id/x" "$R/up/$path"
+done <<< "$kept"
 export R lower limit cache uid host
 
 rc=0
@@ -82,19 +90,28 @@ unshare --mount --pid --fork --kill-child --mount-proc bash -c '
   [ "$cache" = rw ] || mount -o remount,bind,ro $N/cache
   mount --bind "$R/tmp" $N/tmp
   l=$limit u=$uid h=$host p=${CIFORGE_PATH:-} j=${CIFORGE_JAVA_HOME:-}
-  unset R lower limit cache uid host OLDPWD CIFORGE_CACHE_MODE CIFORGE_PATH CIFORGE_JAVA_HOME
+  ending=${CIFORGE_ENDING:-} always=${CIFORGE_ALWAYS:-}
+  unset R lower limit cache uid host OLDPWD CIFORGE_CACHE_MODE CIFORGE_PATH CIFORGE_JAVA_HOME CIFORGE_ENDING CIFORGE_ALWAYS
+  drop=(setpriv --reuid "$u" --regid "$u" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs)
   if [ -n "$h" ]; then
     # settings of the worker image, which mean nothing here
     unset JAVA_HOME JAVA_VERSION MAVEN_HOME MAVEN_CONFIG NODE_VERSION YARN_VERSION
     [ -z "$j" ] || export JAVA_HOME=$j
     cd $N
-    exec chroot . /usr/bin/env -C /app PATH="$p" setpriv --reuid "$u" --regid "$u" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
-      timeout -k 5 "$l" sh -c "$CIFORGE_CMD"
+    drop=(chroot . /usr/bin/env -C /app PATH="$p" "${drop[@]}")
+  else
+    umount /host; umount -l /w; [ ! -d /h ] || umount -l /h
+    cd /app
   fi
-  umount /host; umount -l /w; [ ! -d /h ] || umount -l /h
-  cd /app
-  exec setpriv --reuid "$u" --regid "$u" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
-    timeout -k 5 "$l" sh -c "$CIFORGE_CMD"
+  [ -n "$ending" ] || exec "${drop[@]}" timeout -k 5 "$l" sh -c "$CIFORGE_CMD"
+  rc=0; "${drop[@]}" timeout -k 5 "$l" sh -c "$CIFORGE_CMD" || rc=$?
+  # this shell is process 1 here: whatever the step left running ends before `always` starts
+  kill -KILL -1 2>/dev/null || true
+  unset CIFORGE_CMD
+  run_always() { "${drop[@]}" timeout -k 5 60 sh -c "$1"; }
+  eval "$ending"
+  ending "$rc" "$N/tmp/ciforge-part"
+  exit "$ended"
 ' || rc=$?
 [ $rc -ne 124 ] || echo "ciforge: stopped after ${limit}s (raise \`timeout\` to allow longer)" >&2
 [ $rc -eq 0 ] || exit $rc
@@ -107,6 +124,16 @@ fi
 
 set -o pipefail
 cd "$R/up"
+# taken out before anything is collected, so it never ends up in an image
+[ -z "$kept" ] || while read -r id path; do
+  # the step may have put links in the way
+  at=$(cd "$(dirname "$path")" 2>/dev/null && pwd -P) || continue
+  case $at/ in "$R/up/"*) ;; *) continue;; esac
+  [ -e "$path" ] && [ ! -L "$path" ] || continue
+  mkdir -p /w/kept "$R/new-$id"; mv "$path" "$R/new-$id/x"
+  mv "/w/kept/$id" "$R/old-$id" 2>/dev/null || true
+  mv -T "$R/new-$id" "/w/kept/$id" 2>/dev/null || true
+done <<< "$kept"
 B=/host/tmp/$run
 # pack DIR LIST KIND: store the listed files as one image layer.
 # Fixed order, time and owner: the same files always give the same layer.
@@ -143,10 +170,23 @@ unjar() {
 # manifest FILE KEY: long lines are folded with a leading space
 manifest() { tr -d '\r' < "$1" | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n //g' | sed -n "s/^$2: *//p" | head -1; }
 
+# Quarkus makes a folder: its libraries, then the app
+quarkus() {
+  L=$R/app; mkdir -p "$L"; cp -R "$1/." "$L/"
+  printf '%s\n' -jar /app/quarkus-run.jar > "$L/app.args"
+  chmod -R a+rX "$L"; cd "$L"
+  find ./lib -print0 | LC_ALL=C sort -z > "$R/deps.list"
+  find . -mindepth 1 -path ./lib -prune -o -print0 | LC_ALL=C sort -z > "$R/own.list"
+  pack "$L" "$R/deps.list" deps
+  pack "$L" "$R/own.list" own
+}
+
 # Finds the one runnable jar and lays it out so dependencies get a layer of their own.
 runnable_jar() {
+  q=$(find . -path '*/target/quarkus-app/quarkus-run.jar')
+  if [ $# -eq 0 ] && [ -n "$q" ] && [ "$(wc -l <<< "$q")" -eq 1 ]; then quarkus "${q%/*}"; return; fi
   if [ $# -gt 0 ]; then found=$(for g in "$@"; do compgen -G "./${g#./}" || true; done)
-  else found=$(find . -path '*/target/*.jar' ! -path '*/target/*/*' | LC_ALL=C sort); fi
+  else found=$(find . \( -path '*/target/*.jar' -o -path '*/target/*.war' \) ! -path '*/target/*/*' | LC_ALL=C sort); fi
   found=$(grep -vE '(-sources|-javadoc|-tests|-plain)\.jar$|/original-[^/]*$' <<< "$found" || true)
   only=META-INF/MANIFEST.MF; [ "$(wc -l <<< "$found")" -gt 1 ] || only=   # a single jar is opened just once
   pick=; n=0; names=
@@ -156,11 +196,13 @@ runnable_jar() {
     [ -f "$R/m/META-INF/MANIFEST.MF" ] && [ -n "$(manifest "$R/m/META-INF/MANIFEST.MF" Main-Class)" ] || continue
     pick=$f; n=$((n+1)); names="$names ${f#./}"
   done <<< "$found"
-  [ $n -gt 0 ] || die "no runnable jar in target/ (none has a Main-Class). Add the Spring Boot or Shade plugin, or turn the image off with [image] enabled = false"
+  [ $n -gt 0 ] || die "no runnable jar in target/ (none has a Main-Class). Add the Spring Boot, Quarkus or Shade plugin, or turn the image off with [image] enabled = false"
   [ $n -eq 1 ] || die "several runnable jars:$names. Choose one with [maven] jar = \"path\""
   jar=$PWD/${pick#./}; L=$R/app; mkdir -p "$L"
   if [ -n "$only" ]; then rm -rf "$R/m"; unjar "$R/m"; fi
   main=$(manifest "$R/m/META-INF/MANIFEST.MF" Start-Class)
+  # an executable war has another layout inside, and starts like any jar
+  case $jar in *.war) main=;; esac
   if [ -n "$main" ]; then
     x=$R/m
     mkdir -p "$x/BOOT-INF/lib" "$x/BOOT-INF/classes"
@@ -198,11 +240,17 @@ case $collect in
   jar) runnable_jar "$@"; exit 0;;
   deps)
     mkdir -p "$R/deps" node_modules
-    mv node_modules "$R/deps/"
+    # one at the root, and in a workspace maybe one per package
+    find . -type d -name node_modules -prune -print0 > "$R/found"
+    while IFS= read -r -d '' m; do mkdir -p "$R/deps/$(dirname "$m")"; mv "$m" "$R/deps/$m"; done < "$R/found"
     mv -T "$R/deps" "/w/deps/$key" 2>/dev/null || [ -d "/w/deps/$key" ]
     exit 0;;
-  prod) kind=deps; mkdir -p node_modules; find ./node_modules ! -type c -print0;;
-  all)  find . -mindepth 1 -path ./node_modules -prune -o ! -type c -print0;;
+  prod) kind=deps; mkdir -p node_modules; find . -type d -name node_modules -prune -print0 | while IFS= read -r -d '' m; do find "$m" ! -type c -print0; done;;
+  all)
+    # everything except installed packages; a node_modules that the build made stays
+    skip=(-path ./node_modules)
+    if [ -n "$deps" ]; then while IFS= read -r m; do skip+=(-o -path "$m"); done < <(cd "/w/deps/$deps" && find . -type d -name node_modules -prune); fi
+    find . -mindepth 1 \( "${skip[@]}" \) -prune -o ! -type c -print0;;
   list) for o in "$@"; do
           o=${o#./}; o=${o%/}
           [ -e "$o" ] || [ -L "$o" ] || die "step finished but did not write \`$o\`"
@@ -236,6 +284,14 @@ pub struct Job {
     pub timeout: u64
     /// Maven downloads as it goes, so its steps may write to the shared repository.
     pub maven: bool = false
+    pub kept: Vec<str> = []
+    /// Folders of a workspace's packages.
+    pub packages: Vec<str> = []
+    /// Script for afterwards, and the code that decides how the step ended. See env.blood.
+    pub always: str = ""
+    pub ending: str = ""
+    /// Where output goes while the step runs.
+    pub live: str = ""
 }
 
 /// One container per project and worker image, so projects never share state.
@@ -319,7 +375,7 @@ pub fn pick_jobs(probe: str, asked: u64) -> u64 {
 }
 
 /// Runs one step. stdout and stderr come back interleaved in `stdout`.
-pub fn exec(w: Worker, j: Job, owner: str) -> std.sys.Output needs { std.sys.Process } fails { ciforge.Error } {
+pub fn exec(w: Worker, j: Job, owner: str) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { ciforge.Error } {
     let a: Vec<str> = ["docker", "exec", "-e", "CI=true", "-e", "HOME=/tmp", "-e", "CIFORGE_ENV=/tmp/ciforge-env", "-e", "npm_config_update_notifier=false",
         "-e", "COREPACK_HOME=/cache/corepack", "-e", "COREPACK_ENABLE_DOWNLOAD_PROMPT=0", "-e", "npm_config_store_dir=/cache/pnpm"]
     a.push("-e")
@@ -330,6 +386,8 @@ pub fn exec(w: Worker, j: Job, owner: str) -> std.sys.Output needs { std.sys.Pro
             "MAVEN_ARGS=-Dmaven.repo.local=/cache/m2 -Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-gav",
             "MAVEN_OPTS=-Duser.home=/tmp -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xshare:auto"] { a.push("-e"); a.push(e.clone()) }
     }
+    if !j.kept.is_empty() { a.push("-e"); a.push("CIFORGE_KEPT=${std.text.join(j.kept, "\n")}") }
+    if !j.ending.is_empty() { for e in ["CIFORGE_ENDING=${j.ending}", "CIFORGE_ALWAYS=${j.always}"] { a.push("-e"); a.push(e.clone()) } }
     for e in w.host_env { a.push("-e"); a.push(e.clone()) }
     for e in j.env { a.push("-e"); a.push(e.clone()) }
     // the name alone: docker reads the value from our environment, so it never shows in `ps`
@@ -341,11 +399,7 @@ pub fn exec(w: Worker, j: Job, owner: str) -> std.sys.Output needs { std.sys.Pro
     }
     for u in j.uses { a.push(u.clone()) }
     for o in j.outputs { a.push(o.clone()) }
-    let cmd = ciforge.command(a)
-    cmd.stderr = std.sys.Stream.MergeStdout
-    try { std.sys.Process.run_status(cmd)? } catch {
-        std.sys.IoError { .. } => fail ciforge.Error { what: "cannot start `docker exec`" }
-    }
+    ciforge.run_streamed(a, "", .None, j.live)?
 }
 
 test "jobs follow cpu and memory" {

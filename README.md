@@ -25,8 +25,10 @@ $ ciforge
 - **No config needed.** Steps come from `package.json` scripts or `pom.xml`.
 - **Parallel by default.** Steps start as soon as what they need has passed.
 - **Cached by content.** A step whose inputs didn't change doesn't run. README edits trigger nothing.
+- **Shared between machines.** Keep results in a folder or your own storage, and a new CI machine starts warm.
+  [Caching](docs/caching.md)
 - **No `docker build`.** ciforge writes image layers itself and hands Docker only the new ones.
-- **Clear output.** Live timers in a terminal, plain lines in CI, and errors at the end where you can find them.
+- **Clear output.** Every line as it happens, with the time and its step in color, and errors repeated at the end.
 - **Your tools or ours.** Steps use the tools installed on your machine, on Linux and on a Mac. Name an image to run
   them in a container instead.
 - **Everything can be replaced.** Any command, the images, or the whole Docker step.
@@ -67,6 +69,7 @@ Two samples are included: `ciforge -C examples/node-api` and `ciforge -C example
 | [Getting started](docs/getting-started.md) | Node.js and Maven projects, recipes, pushing, running in CI, common problems |
 | [Configuration](docs/configuration.md) | Every `ciforge.toml` setting and command-line option |
 | [How it works](docs/how-it-works.md) | Caching, scheduling, isolation and image layers |
+| [Caching](docs/caching.md) | Sharing results between machines, and tools' own caches |
 | [Contributing](CONTRIBUTING.md) | Building, testing and code layout |
 
 ## Speed
@@ -84,7 +87,7 @@ A first run is no faster than `npm ci` plus `docker build`. Compare for yourself
 
 ## Not supported yet
 
-Gradle, WAR files, npm and pnpm monorepos, yarn, plugins, a shared remote cache, webhooks and a server.
+Gradle, WAR files that need a server, Yarn, Bun, images for static websites, plugins, webhooks and a server.
 
 ## License
 

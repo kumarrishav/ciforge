@@ -22,6 +22,16 @@ pub struct Step {
     /// `if`, when the answer depends on steps that haven't run yet.
     pub cond: str = ""
     pub values: ciforge.cond.Values = ciforge.cond.Values {}
+    /// `pre_run`, `post_run` and `always`.
+    pub pre: str = ""
+    pub post: str = ""
+    pub always: str = ""
+    /// Its `if` asks how other steps ended, so it may run although one failed. Never cached.
+    pub watches: bool = false
+    /// `ID PATH` of files kept between runs.
+    pub kept: Vec<str> = []
+    /// Changes when what a step downloads may change.
+    pub stamp: str = ""
     /// Why this step is skipped, when that's already known.
     pub skip: str = ""
 }
@@ -65,6 +75,16 @@ priv fn judge(mut k: ciforge.Key, cond: str, v: ciforge.cond.Values, alone: bool
     (cond.clone(), "")
 }
 
+priv fn add_parts(mut k: ciforge.Key, parts: Vec<str>) {
+    for p in parts { if !p.is_empty() { k.add("parts"); k.add_all(parts); return } }
+}
+
+priv fn pom_hash(p: ciforge.project.Project) -> str {
+    let poms: Vec<u64> = []
+    for i in 0..p.files.len() { if p.files[i].path == "pom.xml" || p.files[i].path.ends_with("/pom.xml") { poms.push(i) } }
+    ciforge.project.tree_hash(p.files, poms)
+}
+
 priv fn everything(p: ciforge.project.Project, ignored: bool) -> Vec<u64> {
     let v: Vec<u64> = []
     for i in 0..p.files.len() { if ignored || !p.files[i].ignored { v.push(i) } }
@@ -96,14 +116,30 @@ priv fn maven_cmd(p: ciforge.project.Project, c: ciforge.config.Config) -> str {
     "mvn -B -ntp$threads ${std.text.join(c.goals, " ")}"
 }
 
-priv fn install_cmd(pm: str, prod: bool) -> str {
-    if pm == "pnpm" {
-        if prod { "pnpm install --frozen-lockfile --prefer-offline --prod" } else { "pnpm install --frozen-lockfile --prefer-offline" }
-    } else if prod { "npm ci --omit=dev --prefer-offline --no-audit --no-fund" } else { "npm ci --prefer-offline --no-audit --no-fund" }
+/// pnpm follows a package to what it depends on only when it's given by name.
+priv fn package_name(p: ciforge.project.Project, dir: str) -> str {
+    for k in p.packages { if k.dir == dir { return k.info.name.clone() } }
+    dir.clone()
+}
+
+/// `only` is the workspace package that is shipped, if not all of them.
+priv fn install_cmd(p: ciforge.project.Project, prod: bool, only: str) -> str {
+    let cmd = if p.pm == "pnpm" { "pnpm install --frozen-lockfile --prefer-offline${if prod { " --prod" } else { "" }}" }
+        else { "npm ci${if prod { " --omit=dev" } else { "" }} --prefer-offline --no-audit --no-fund" }
+    if only.len() > 0 { cmd.push(if p.pm == "pnpm" { " --filter '${package_name(p, only)}...'" } else { " --workspace $only" }) }
+    let out = if p.skip_prepare(prod) { "npm pkg delete scripts.prepare && $cmd" } else { cmd }
+    for k in p.packages {
+        if k.info.skip_prepare(prod) { out = "(cd ${k.dir} && npm pkg delete scripts.prepare) && $out" }
+    }
+    out
 }
 
 /// `node dist/server.js` can start without npm or a shell in between, so signals reach it.
-pub fn start_cmd(p: ciforge.project.Project) -> Vec<str> {
+pub fn start_cmd(p: ciforge.project.Project, package: str) -> Vec<str> {
+    if !package.is_empty() {
+        for k in p.packages { if k.dir == package { return start_cmd(k.info, "") } }
+        return []
+    }
     if p.pm == "maven" {
         // app.args is written by the worker once it has seen the jar; Java 8 can't read @files
         return if p.java > 8 { ["java", "@/app/app.args"] } else { ["sh", "-c", "exec java $$(cat /app/app.args)"] }
@@ -130,25 +166,28 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
     let maven = p.pm == "maven"
     let native = c.image.builder == "native"
     // 1. install
-    let deps_cmd = c.install.run.clone() ?? install_cmd(p.pm, false)
+    let deps_cmd = c.install.run.clone() ?? install_cmd(p, false, "")
     let manifests: Vec<str> = ["package.json", "${p.lockfile}", ".npmrc", ".pnpmfile.cjs", "pnpm-workspace.yaml"]
     let globs = c.install.inputs.clone()
     globs.push("patches/**")
+    for k in p.packages { manifests.push("${k.dir}/package.json"); manifests.push("${k.dir}/.npmrc") }
     let dep_files = pick(p, globs, manifests)
     let facts = p.install_facts.clone()
-    for i in dep_files { if p.files[i].path != "package.json" { facts.push("${p.files[i].path}=${p.files[i].sha}") } }
+    for i in dep_files { if p.files[i].path != "package.json" && !(p.workspace && p.files[i].path.ends_with("/package.json")) { facts.push("${p.files[i].path}=${p.files[i].sha}") } }
     let first: Vec<u64> = []
     if !maven && (p.has_deps || c.install.run.is_some()) {
         let k = ciforge.Key.new("install")
         k.add(ids.worker)
         k.add(deps_cmd)
         k.add_all(facts)
+        add_parts(mut k, [c.install.pre.clone(), c.install.post.clone(), c.install.always.clone()])
         env_facts(mut k, c.install.env, c.install.pass_env)
         plan.deps_key = k.done()
         plan.steps.push(Step {
             name: "install", kind: .Install, cmd: deps_cmd.clone(), key: plan.deps_key.clone(),
             tree: ciforge.project.tree_hash(p.files, dep_files), files: dep_files.clone(), collect: "deps",
             env: c.install.env.clone(), pass_env: c.install.pass_env.clone(), timeout: c.install.timeout,
+            pre: c.install.pre.clone(), post: c.install.post.clone(), always: c.install.always.clone(),
         })
         first.push(0)
     }
@@ -161,8 +200,8 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
         for s in c.steps { if s.name == name { configured = true } }
         if configured { continue }
         if maven { cfgs.push(ciforge.config.StepCfg { name: name.clone(), env: c.env.clone(), pass_env: c.pass_env.clone() }) }
-        else if p.script(name) is .Some(body) {
-            if !is_placeholder(body) { cfgs.push(ciforge.config.StepCfg { name: name.clone(), env: c.env.clone(), pass_env: c.pass_env.clone() }) }
+        else if p.script_cmd(name).is_some() {
+            if !is_placeholder(p.script(name) ?? "") { cfgs.push(ciforge.config.StepCfg { name: name.clone(), env: c.env.clone(), pass_env: c.pass_env.clone() }) }
         }
     }
     for s in c.steps { if s.enabled { cfgs.push(s.clone()) } }
@@ -191,8 +230,7 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
             let verify = maven && s.name == "verify"
             let cmd = if verify && s.run.is_none() { maven_cmd(p, c) } else { s.run.clone() ?? {
                 if maven { fail ciforge.Error { what: "step `${s.name}` has no `run`" } }
-                if p.script(s.name).is_none() { fail ciforge.Error { what: "step `${s.name}` has no `run`, and package.json has no script with that name" } }
-                "${p.pm} run ${s.name}"
+                p.script_cmd(s.name) ?? fail ciforge.Error { what: "step `${s.name}` has no `run`, and package.json has no script with that name" }
             } }
             let files = if s.inputs.is_empty() { all.clone() } else { pick(p, s.inputs, [if maven { "pom.xml" } else { "package.json" }]) }
             let tree = if s.inputs.is_empty() { all_tree.clone() } else { ciforge.project.tree_hash(p.files, files) }
@@ -210,13 +248,27 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
             k.add(tree)
             k.add(collect)
             k.add_all(outputs)
+            add_parts(mut k, [s.pre.clone(), s.post.clone(), s.always.clone()])
+            let watched = ciforge.cond.steps_in(s.cond)
+            for w in watched {
+                if !(s.needs.clone() ?? []).contains(w) { fail ciforge.Error { what: "`if` of step `${s.name}` asks about `$w`, so add it to that step's `needs`" } }
+            }
             env_facts(mut k, s.env, s.pass_env)
             for n in needs { k.add(plan.steps[n].key) }
+            let kept: Vec<str> = []
+            for f in s.cache {
+                k.add("cache $f")
+                let id = ciforge.Key.new("kept")
+                for x in ["${ids.worker}", "${p.name}", "${s.name}", "$f"] { id.add(x) }
+                kept.push("${id.done()} $f")
+            }
             let values = ciforge.cond.Values.of(c.known, s.env, s.pass_env)
             let (cond, skip) = judge(mut k, s.cond, values, needs.len() == first.len())?
             plan.steps.push(Step {
                 name: s.name.clone(), kind: .Script, cmd, key: k.done(), needs, files, tree, collect, outputs,
-                env: s.env.clone(), pass_env: s.pass_env.clone(), timeout: s.timeout, cond, values, skip,
+                env: s.env.clone(), pass_env: s.pass_env.clone(), timeout: s.timeout, cond, values, skip, kept,
+                pre: s.pre.clone(), post: s.post.clone(), always: s.always.clone(), watches: !watched.is_empty(),
+                stamp: if maven { pom_hash(p) } else { "" },
             })
             placed[ci] = true
             left -= 1
@@ -229,7 +281,7 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
     let image_needs: Vec<u64> = []
     let has_outputs = false
     for i in 0..plan.steps.len() {
-        let wanted = if c.image.needs is .Some(only) { only.contains(plan.steps[i].name) } else { plan.steps[i].kind == .Script }
+        let wanted = if c.image.needs is .Some(only) { only.contains(plan.steps[i].name) } else { plan.steps[i].kind == .Script && !plan.steps[i].watches }
         if wanted && plan.steps[i].kind == .Script {
             image_needs.push(i)
             if plan.steps[i].collect != "none" { has_outputs = true }
@@ -239,17 +291,19 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
         for n in only { if plan.index(n).is_none() { fail ciforge.Error { what: "`image.needs` names `$n`, which isn't a step" } } }
     }
     if native && p.has_prod_deps {
-        let cmd = install_cmd(p.pm, true)
+        let cmd = install_cmd(p, true, c.image.package)
         let k = ciforge.Key.new("prod-deps")
         k.add(if ids.linux.is_empty() { ids.worker } else { ids.linux })
         k.add(cmd)
         k.add_all(facts)
+        add_parts(mut k, [c.install.pre.clone(), "", c.install.always.clone()])
         env_facts(mut k, c.install.env, c.install.pass_env)
         image_needs.push(plan.steps.len())
         plan.steps.push(Step {
             name: "prod-deps", kind: .Script, cmd, key: k.done(), needs: first.clone(),
             tree: ciforge.project.tree_hash(p.files, dep_files), files: dep_files.clone(), collect: "prod",
             env: c.install.env.clone(), pass_env: c.install.pass_env.clone(), timeout: c.install.timeout,
+            pre: c.install.pre.clone(), always: c.install.always.clone(),
         })
     }
 
@@ -263,7 +317,8 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
     let files = if !native { everything(p, true) }
         else if maven { if c.image.include.is_empty() { [] } else { pick(p, c.image.include, []) } }
         else if !c.image.include.is_empty() { pick(p, c.image.include, ["package.json"]) }
-        else if has_outputs { pick(p, [], ["package.json"]) }
+        // packages use each other through links, so their files have to be there
+        else if has_outputs && !p.workspace { pick(p, [], ["package.json"]) }
         else { all.clone() }
     let cmd = if c.image.builder == "custom" { c.image.run.clone() }
         else if c.image.builder == "buildkit" { "docker buildx build --load -f ${c.image.dockerfile} -t $$CIFORGE_IMAGE ." }
@@ -273,9 +328,10 @@ pub fn make(p: ciforge.project.Project, c: ciforge.config.Config, ids: Ids) -> P
     k.add(ids.base)
     k.add(cmd)
     k.add(tree)
-    k.add_all(if c.image.cmd.is_empty() { start_cmd(p) } else { c.image.cmd.clone() })
+    k.add_all(if c.image.cmd.is_empty() { start_cmd(p, c.image.package) } else { c.image.cmd.clone() })
     k.add_all(c.image.env)
     k.add(c.image.user)
+    if !c.image.package.is_empty() { k.add(c.image.package) }
     for n in image_needs { k.add(plan.steps[n].key) }
     let values = ciforge.cond.Values.of(c.known, c.env, c.pass_env)
     let (cond, skip) = judge(mut k, c.image.cond, values, false)?
@@ -310,7 +366,7 @@ test "default plan and key changes" {
         assert a.deps_key == b.deps_key
         assert a.steps[1].key != b.steps[1].key
         assert a.steps[3].key == b.steps[3].key
-        assert start_cmd(p).len() == 2
+        assert start_cmd(p, "").len() == 2
     }
 }
 

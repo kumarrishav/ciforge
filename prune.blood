@@ -116,7 +116,7 @@ priv fn results(cache: str, now: u64, l: Limits) -> u64 needs { std.sys.Fs } {
 /// Copies that are cheap to make again, and leftovers of runs that were killed.
 priv fn scratch(cache: str, now: u64, l: Limits) -> u64 needs { std.sys.Fs } {
     let freed: u64 = 0
-    for d in ["src", "tmp", "bases"] {
+    for d in ["src", "tmp", "live", "bases"] {
         let most = if d == "bases" { std.num.max(1u64, l.days) * DAY } else { DAY }
         for name in names_in("$cache/$d") {
             let path = "$cache/$d/$name"
@@ -127,8 +127,8 @@ priv fn scratch(cache: str, now: u64, l: Limits) -> u64 needs { std.sys.Fs } {
     }
     // folders of steps that ran directly on this machine; see native.blood
     for name in names_in("$cache/native") {
-        for d in ["src", "deps", "run", "trash", "gz"] {
-            let most = if d == "deps" || d == "gz" { std.num.max(1u64, l.days) * DAY } else { 2 * DAY }
+        for d in ["src", "deps", "run", "trash", "gz", "kept"] {
+            let most = if d == "deps" || d == "gz" || d == "kept" { std.num.max(1u64, l.days) * DAY } else { 2 * DAY }
             for f in names_in("$cache/native/$name/$d") {
                 let path = "$cache/native/$name/$d/$f"
                 if now - std.num.min(now, used_ms(path)) < most { continue }
@@ -145,8 +145,8 @@ priv const WORKER_SCRIPT: str = r#"
 set -eu
 days=$1; short=$days; [ "$short" -le 2 ] || short=2
 mkdir -p /w/used
-for k in src out deps; do
-  age=$short; [ "$k" != deps ] || age=$days
+for k in src out deps kept; do
+  age=$short; case $k in deps|kept) age=$days;; esac
   for p in "/w/$k"/*; do
     [ -d "$p" ] || continue
     m=/w/used/$k-${p##*/}

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end checks against real Docker. Usage: tests/e2e.sh [group...]
-# Groups: steps image pnpm push maven host prune native. Each uses its own folder, cache and worker.
+# Groups: steps image pnpm push maven host prune native cache cachenative shapes parts partsnative. Each uses its own folder, cache and worker.
 set -uo pipefail; esc=$'\033'
 here=$(cd "$(dirname "$0")/.." && pwd); bin=$here/ciforge
-groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven host prune native)
+groups=("$@"); [ $# -gt 0 ] || groups=(steps image pnpm push maven host prune native cache cachenative shapes parts partsnative)
 if [ ${#groups[@]} -gt 1 ]; then
   pids=(); for g in "${groups[@]}"; do "$0" "$g" & pids+=($!); done
   rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc
@@ -11,7 +11,7 @@ fi
 g=${groups[0]}; T=$(mktemp -d "${TMPDIR:-/tmp}/ciforge-e2e.XXXXXX"); P=$T/p; mkdir -p "$P"
 unset FORCE_COLOR NO_COLOR GITHUB_ACTIONS GITHUB_REF_TYPE GITHUB_REF_NAME GITLAB_CI; export CIFORGE_CACHE=$T/cache; fails=0; img=cf-e2e-$g
 # the same checks on every system; the host group covers the Linux default
-case $g in host|native) ;; maven) export CIFORGE_WORKER_IMAGE=maven:3.9-eclipse-temurin-21;; *) export CIFORGE_WORKER_IMAGE=node:22-slim;; esac
+case $g in host|native|cachenative|partsnative) ;; maven) export CIFORGE_WORKER_IMAGE=maven:3.9-eclipse-temurin-21;; *) export CIFORGE_WORKER_IMAGE=node:22-slim;; esac
 cleanup() {
   "$bin" clean -C "$P" >/dev/null 2>&1
   [ "$g" = push ] && docker rm -f cf-e2e-registry >/dev/null 2>&1
@@ -30,6 +30,145 @@ app() {
 }
 
 case $g in
+cache|cachenative)
+  # another machine: nothing local, only what was shared
+  machine() { "$bin" clean -C "$P" >/dev/null 2>&1; export CIFORGE_CACHE=$T/machine$1; }
+  app '{"lint":"echo linting","build":"mkdir -p dist .tool/cache && cat .tool/cache/n 2>/dev/null; echo x >> .tool/cache/n; cp a.js dist/; echo RUNS=$(grep -c x .tool/cache/n)","start":"node dist/a.js"}'
+  (cd "$P" && npm install --silent --no-audit --no-fund ms@2.1.3 >/dev/null 2>&1; rm -rf node_modules)
+  none='[image]\nenabled = false\n'
+  printf '[step.build]\ncache = [".tool/cache"]\noutputs = ["dist", ".tool"]\n[cache]\nfolder = ".shared"\n'"$none" > "$P/ciforge.toml"
+  run -v; ok "results are stored in a folder" '[ $code = 0 ] && has "stored" && has RUNS=1 && [ -n "$(ls "$P/.shared/v1/blobs")" ]'
+  run; ok "the shared folder isn't a source" 'has " 0 ran" && ! has stored'
+  machine 2; run; ok "another machine runs nothing" '[ $code = 0 ] && has " 0 ran" && has "(2 from the shared cache)"'
+  machine 3; echo '// edit' >> "$P/a.js"; run -v
+  ok "after an edit, node_modules and the tool cache come from the shared cache" 'has "from the shared cache" && ! has "added 1 package" && has RUNS=2'
+  run --no-cache -v build; ok "--no-cache starts tools without their cache" 'has RUNS=1'
+  ok "a tool cache isn't among the kept files" '! (for b in "$CIFORGE_CACHE"/blobs/*; do tar -tzf "$b"; done | grep -q "^app/.tool/cache")'
+  machine 4; for b in "$P"/.shared/v1/blobs/*; do rm -f "$b"; echo junk > "$b"; done
+  printf '[step.build]\ncache = [".tool/cache"]\n[step.use]\nrun = "ls dist"\nneeds = ["build"]\n[cache]\nfolder = ".shared"\n'"$none" > "$P/ciforge.toml"
+  run; ok "damaged archives only cost time" '[ $code = 0 ]'
+  rm -rf "$P/.shared"; mkdir "$T/remote"
+  printf '[step.use]\nrun = "ls dist"\nneeds = ["build"]\n[cache]\nget = "cp %s/$(echo $CIFORGE_KEY | tr / _) $CIFORGE_FILE"\nput = "echo $CIFORGE_KEY >> %s/log; cp $CIFORGE_FILE %s/$(echo $CIFORGE_KEY | tr / _)"\n'"$none" "$T/remote" "$T/remote" "$T/remote" > "$P/ciforge.toml"
+  machine 5; run; ok "commands can store results" '[ $code = 0 ] && has stored && grep -q v1/blobs/ "$T/remote/log"'
+  machine 6; run; ok "commands can bring them back" '[ $code = 0 ] && has " 0 ran"'
+  machine 7; printf '[step.use]\nrun = "ls -l dist"\nneeds = ["build"]\n' > "$T/top"; { cat "$T/top"; sed -n '/^\[cache\]/,$p' "$P/ciforge.toml"; } > "$T/new"; cp "$T/new" "$P/ciforge.toml"
+  run use; ok "files are fetched for a step that needs them" '[ $code = 0 ] && has "1 ran" && has "from the shared cache" && [ -n "$(ls "$CIFORGE_CACHE/blobs")" ]'
+  machine 8; rm -f "$T"/remote/v1_blobs_*; echo '// again' >> "$T/top"; printf '[step.use]\nrun = "ls -la dist"\nneeds = ["build"]\n' > "$T/top"; { cat "$T/top"; sed -n '/^\[cache\]/,$p' "$P/ciforge.toml"; } > "$T/new"; cp "$T/new" "$P/ciforge.toml"
+  : > "$T/remote/log"; run use; ok "a missing archive is built and stored again" '[ $code = 0 ] && grep -q v1/blobs/ "$T/remote/log"'
+  printf '[cache]\nget = "cp %s/$(echo $CIFORGE_KEY | tr / _) $CIFORGE_FILE"\nput = "echo NO >> %s/log"\nput_if = "env.CAN_PUT"\n'"$none" "$T/remote" "$T/remote" > "$P/ciforge.toml"
+  : > "$T/remote/log"; echo '// 3' >> "$P/a.js"; run; ok "put_if stops storing" '[ $code = 0 ] && [ ! -s "$T/remote/log" ] && ! has stored'
+  printf '[cache]\nget = "no-such-command"\nput = "echo no access >&2; exit 1"\n'"$none" > "$P/ciforge.toml"
+  echo '// 4' >> "$P/a.js"; run; ok "a broken shared cache is reported, and the build goes on" '[ $code = 0 ] && has "get\` can'"'"'t run"'
+  printf '[cache]\nget = "exit 1"\nput = "echo no access >&2; exit 1"\n'"$none" > "$P/ciforge.toml"
+  echo '// 5' >> "$P/a.js"; run; ok "a failed put is reported" '[ $code = 0 ] && has "no access"'
+  printf '[cache]\nput = "x"\n' > "$P/ciforge.toml"; run; ok "a bad [cache] is explained" '[ $code = 2 ] && has "[cache] needs"'
+  ;;
+parts|partsnative)
+  app '{"test":"echo tests with $DB $LOCAL; exit ${RC:-0}"}'
+  # said STEP TEXT: a line of that step's output, not its command
+  said() { grep -qE "\[$1\] +${2:-}" <<<"$out"; }
+  toml() { cat > "$P/ciforge.toml"; printf '[image]\nenabled = false\n' >> "$P/ciforge.toml"; }
+  order() { sed -n 's/^[0-9:]* \[test\] *//p' <<<"$out" | grep -E '^(✓|✗|▸) |^(tests|post|after|setup)' | sed -E 's/ [0-9.]+m?s$//' | tr '\n' ','; }
+  full() { toml <<E
+[step.test]
+pre_run = """
+echo setup; export LOCAL=loc
+echo DB=one >> \$CIFORGE_ENV
+"""
+post_run = "echo post \$DB \$LOCAL; echo COVER=90 >> \$CIFORGE_ENV"
+always = "echo after \$CIFORGE_STATUS,\$CIFORGE_FAILED_IN,\$CIFORGE_EXIT_CODE db=\$DB local=\$LOCAL; echo LATE=1 >> \$CIFORGE_ENV"
+env = { RC = "$1" }
+[step.report]
+needs = ["test"]
+run = "echo got \$DB \$COVER late=\$LATE"
+E
+  }
+  full 0; run test report; ok "parts run in order around the default command" '[ $code = 0 ] && [ "$(order)" = "▸ pre_run: echo setup; export LOCAL=loc ...,setup,✓ pre_run,▸ npm run test,tests with one loc,✓ run,▸ post_run: echo post \$DB \$LOCAL; echo COVER=90 >> \$CIFORGE_ENV,post one loc,✓ post_run,▸ always: echo after \$CIFORGE_STATUS,\$CIFORGE_FAILED_IN,\$CIFORGE_EXIT_CODE db=\$DB local=\$LOCAL; echo LATE=1 >> \$CIFORGE_ENV,after passed,,0 db=one local=,✓ always,✓," ]'
+  ok "later steps get what the parts wrote, but not always" 'has "got one 90 late="  && ! has "late=1"'
+  run test report; ok "a cached step runs none of its parts" '[ $code = 0 ] && has " 0 ran" && ! has setup'
+  full 3; run test report; ok "after a failure only always runs" '[ $code = 1 ] && has "✗ run failed (exit code 3)" && has "after failed,run,3 db=one" && ! said test "post " && ! said report'
+  toml <<'E'
+[step.a]
+pre_run = "exit 5"
+run = "echo ran"
+always = "echo after $CIFORGE_FAILED_IN $CIFORGE_EXIT_CODE; exit 9"
+[step.b]
+run = "echo fine"
+post_run = "false"
+[step.c]
+run = "echo fine"
+always = "exit 9"
+E
+  run a; ok "a failed pre_run stops the step" '[ $code = 1 ] && has "✗ pre_run failed (exit code 5)" && has "after pre_run 5" && ! said a ran && has "(exit code 9)"'
+  run b; ok "a failed post_run fails the step" '[ $code = 1 ] && has "✗ post_run failed (exit code 1)"'
+  run c; ok "a failed always only warns" '[ $code = 0 ] && has "always\` of step \`c\` failed"'
+  toml <<'E'
+[step.slow]
+timeout = 2
+run = "(sleep 30; echo leaked) & sleep 30"
+always = "echo after $CIFORGE_FAILED_IN $CIFORGE_EXIT_CODE; ps ax 2>/dev/null | grep -c '[s]leep 30' || true"
+[step.early]
+pre_run = "exit 0"
+run = "echo ran"
+E
+  t=$(date +%s); run slow; ok "always runs after a timeout" '[ $code = 1 ] && has "took too long" && has "after run 124" && [ $(($(date +%s) - t)) -lt 15 ]'
+  run early; ok "exit 0 in pre_run is an error, not a pass" '[ $code = 1 ] && has "ended the whole step"'
+  watch() { toml <<E
+[step.test]
+run = "exit $1"
+[step.build]
+run = "sleep 1; echo built"
+[step.after]
+needs = ["test"]
+run = "echo normal"
+[step.alert]
+needs = ["test", "build", "after"]
+if = "steps.test == 'failed' || steps.build == 'failed'"
+run = "echo ALERTED"
+[step.info]
+needs = ["after"]
+if = "steps.after == 'skipped'"
+run = "echo AFTER-SKIPPED"
+E
+  }
+  watch 1; run; ok "a step can run because another failed" '[ $code = 1 ] && said alert ALERTED && said info AFTER-SKIPPED && ! said after normal'
+  run; ok "and again next time" '[ $code = 1 ] && said alert ALERTED'
+  watch 0; run; ok "it is skipped when all passed" '[ $code = 0 ] && said after normal && ! said alert && ! said info'
+  run; ok "then nothing is left to do" '[ $code = 0 ] && has " 0 ran" && ! has ALERTED'
+  sed 's/, "build", "after"\]/]/' "$P/ciforge.toml" > "$T/x"; cp "$T/x" "$P/ciforge.toml"
+  run plan; ok "asking about a step that isn't in needs is explained" '[ $code != 0 ] && has "asks about \`build\`"'
+  printf '[image]\nif = "steps.test == '"'failed'"'"\n' > "$P/ciforge.toml"; run plan; ok "steps.NAME is only for steps" '[ $code = 2 ] && has "only works in a step"'
+  if [ "$g" = parts ]; then
+    echo '{"name":"x","version":"1.0.0","scripts":{"start":"node a.js"},"dependencies":{"ms":"2.1.3"}}' > "$P/package.json"; (cd "$P" && npm install --package-lock-only --silent --no-audit --no-fund >/dev/null 2>&1)
+    printf '[install]\npre_run = "echo logging in"\nalways = "echo done with install"\n[step.test]\nrun = "ls node_modules"\n[image]\nname = "%s"\n' $img > "$P/ciforge.toml"
+    run; ok "install has parts too, and the image works" '[ $code = 0 ] && has "logging in" && has "done with install" && docker run --rm $img:latest | grep -q hello'
+  fi
+  ;;
+shapes)
+  lock() { (cd "$P" && rm -rf node_modules && npm install --package-lock-only --silent --no-audit --no-fund >/dev/null 2>&1); }
+  echo '{"name":"cf-e2e-shapes","version":"1.0.0","scripts":{"prepare":"husky","start":"node a.js"},"dependencies":{"ms":"2.1.3"},"devDependencies":{"husky":"9.1.7"}}' > "$P/package.json"
+  echo 'console.log("up", require("ms")("1s"))' > "$P/a.js"; lock
+  run; ok "a prepare script with a dev tool (husky)" '[ $code = 0 ] && [ "$(docker run --rm $img:latest)" = "up 1000" ]'
+  echo '{"name":"cf-e2e-shapes","version":"1.0.0","scripts":{"prepare":"npm run build","build":"mkdir -p dist && cp a.js dist/","start":"node dist/a.js"},"dependencies":{"ms":"2.1.3"}}' > "$P/package.json"; lock
+  run; ok "a prepare script that builds" '[ $code = 0 ] && [ "$(docker run --rm $img:latest)" = "up 1000" ]'
+  echo 20 > "$P/.nvmrc"; run plan; ok ".nvmrc chooses the image" 'has "node:20-slim"'; rm "$P/.nvmrc"
+  app '{"test":"echo tested"}'; run; ok "a library has no image" '[ $code = 0 ] && has "no image:" && has "✓ test"'
+  run --push; ok "asking for an image without a start command is an error" '[ $code = 2 ]'
+  mv "$P/package-lock.json" "$P/yarn.lock"; run; ok "Yarn is explained" '[ $code = 2 ] && has "uses Yarn"'; rm "$P/yarn.lock"
+  mkdir -p "$P/packages/util" "$P/apps/api" "$P/apps/web"
+  echo '{"name":"cf-e2e-shapes","private":true,"workspaces":["packages/*","apps/*"]}' > "$P/package.json"
+  echo '{"name":"@m/util","version":"1.0.0","main":"dist/i.js","scripts":{"build":"mkdir -p dist && cp i.js dist/"},"dependencies":{"ms":"2.0.0"}}' > "$P/packages/util/package.json"
+  echo 'module.exports = "util " + require("ms")("1s")' > "$P/packages/util/i.js"
+  echo '{"name":"@m/api","version":"1.0.0","scripts":{"build":"node -p \"require(\\\"@m/util\\\")\" && mkdir -p dist && cp i.js dist/","start":"node dist/i.js"},"dependencies":{"@m/util":"1.0.0","ms":"2.1.3"}}' > "$P/apps/api/package.json"
+  echo 'console.log("api", require("ms/package.json").version, require("@m/util"), process.cwd())' > "$P/apps/api/i.js"
+  echo '{"name":"@m/web","version":"1.0.0","dependencies":{"picocolors":"1.1.1"}}' > "$P/apps/web/package.json"
+  printf '[image]\npackage = "apps/api"\n' > "$P/ciforge.toml"; lock
+  run; ok "a workspace builds, and one of its apps runs" '[ $code = 0 ] && has "✓ build" && [ "$(docker run --rm $img:latest)" = "api 2.1.3 util 1000 /app/apps/api" ]'
+  ok "the image leaves out what only other apps need" '! docker run --rm $img:latest sh -c "find / -name picocolors -type d 2>/dev/null" | grep -q .'
+  CIFORGE_WORKER_IMAGE=host run; ok "a workspace with the machine's own tools" '[ $code = 0 ] && [ "$(docker run --rm $img:latest)" = "api 2.1.3 util 1000 /app/apps/api" ]'
+  echo '// x' >> "$P/apps/api/i.js"; run -v; ok "an edit doesn't install again" '[ $code = 0 ] && ! has "added"'
+  printf '[image]\npackage = "apps/nope"\n' > "$P/ciforge.toml"; run; ok "an unknown package is explained" '[ $code = 2 ] && has "apps/nope"'
+  ;;
 steps)
   app '{"lint":"echo linting","test":"test -f a.js","build":"mkdir -p dist && cp a.js dist/","start":"node dist/a.js"}'
   run; ok "default steps pass" '[ $code = 0 ] && has "✓ build"'
@@ -49,6 +188,12 @@ steps)
   run test; ok "needs passes files along" '[ $code = 0 ]'
   printf '[step.gen]\nrun = "mkdir -p src/gen && echo made > src/gen/x"\noutputs = ["src/gen/**"]\n[step.test]\nrun = "grep made src/gen/x"\nneeds = ["gen"]\n' > "$P/ciforge.toml"
   run test; ok "outputs takes folder/**" '[ $code = 0 ]'
+  printf '[step.a]\nrun = "echo first; sleep 3; echo second"\n[step.b]\nrun = "sleep 1; echo middle; exit 4"\n[image]\nenabled = false\n' > "$P/ciforge.toml"
+  "$bin" -C "$P" a b > "$T/live" 2>&1 & w=$!; early=; for i in $(seq 60); do if grep -q '\] *first$' "$T/live"; then kill -0 $w 2>/dev/null && ! grep -q '\] *second$' "$T/live" && early=1; break; fi; sleep 0.1; done
+  wait $w; code=$?; out=$(cat "$T/live"); ok "output appears while a step is running" '[ -n "$early" ] && [ $code = 1 ]'
+  ok "each line has the time and its step, in the order it happened" '[ "$(grep -oE "^[0-9]{2}:[0-9]{2}:[0-9]{2} \[[ab]\] (first|middle|second)$" <<<"$out" | cut -d" " -f2- | tr "\n" ,)" = "[a] first,[b] middle,[a] second," ]'
+  run -q b; ok "-q shows output only of what failed" '[ $code = 1 ] && has "| middle" && ! grep -q "\[b\]" <<<"$out"'
+  ok "nothing of the live output is left behind" '[ -z "$(ls "$CIFORGE_CACHE/live")" ]'
   printf '[step.lint]\nrun = "echo broken; exit 3"\n' > "$P/ciforge.toml"
   run; ok "a failure stops the image and shows the log" '[ $code = 1 ] && has "| broken" && has "- image"'
   ok "logs are kept, and private" '[ "$(cat "$CIFORGE_CACHE"/logs/*/lint.log)" = broken ] && [ "$(ls -ld "$CIFORGE_CACHE/logs" | cut -c1-10)" = drwx------ ]'
@@ -168,10 +313,16 @@ native)
   run lint test build; ok "cached" 'has " 0 ran"'
   ok "the project folder is untouched" '[ ! -e "$P/dist" ]'
   printf '[step.a]\nrun = "echo a > shared; sleep 1; cat shared"\n[step.b]\nrun = "echo b > shared; sleep 1; cat shared"\n[step.env]\nrun = "echo home=$HOME other=$OTHER- ci=$CI; pwd"\n' > "$P/ciforge.toml"
-  OTHER=1 run -v a b env; ok "parallel steps don't overwrite each other" 'grep -q "| a$" <<<"$out" && grep -q "| b$" <<<"$out"'
+  OTHER=1 run -v a b env; ok "parallel steps don't overwrite each other" 'grep -q "\[a\] *a$" <<<"$out" && grep -q "\[b\] *b$" <<<"$out"'
   ok "steps get HOME but not unlisted variables" 'has "home=$HOME other=- ci=true"'
+  printf '[step.a]\nrun = "echo first; sleep 3; echo second"\n[step.b]\nrun = "sleep 1; echo middle; exit 4"\n[image]\nenabled = false\n' > "$P/ciforge.toml"
+  "$bin" -C "$P" a b > "$T/live" 2>&1 & w=$!; early=; for i in $(seq 60); do if grep -q '\] *first$' "$T/live"; then kill -0 $w 2>/dev/null && ! grep -q '\] *second$' "$T/live" && early=1; break; fi; sleep 0.1; done
+  wait $w; code=$?; out=$(cat "$T/live"); ok "output appears while a step is running" '[ -n "$early" ] && [ $code = 1 ]'
+  ok "each line has the time and its step, in the order it happened" '[ "$(grep -oE "^[0-9]{2}:[0-9]{2}:[0-9]{2} \[[ab]\] (first|middle|second)$" <<<"$out" | cut -d" " -f2- | tr "\n" ,)" = "[a] first,[b] middle,[a] second," ]'
+  run -q b; ok "-q shows output only of what failed" '[ $code = 1 ] && has "| middle" && ! grep -q "\[b\]" <<<"$out"'
+  ok "nothing of the live output is left behind" '[ -z "$(ls "$CIFORGE_CACHE/live")" ]'
   printf '[step.gen]\nrun = "mkdir -p src/gen && echo made > src/gen/x && echo V=7 >> $CIFORGE_ENV"\noutputs = ["src/gen/**"]\n[step.use]\nrun = "cat src/gen/x; echo v=$V"\nneeds = ["gen"]\n[step.nothing]\nrun = "true"\noutputs = ["a.js"]\n' > "$P/ciforge.toml"
-  run -v use; ok "files and variables reach later steps" 'has "| made" && has "v=7"'
+  run -v use; ok "files and variables reach later steps" 'grep -q "\[use\] *made$" <<<"$out" && has "v=7"'
   run nothing; ok "a file that was already there isn't an output" '[ $code = 1 ] && has "did not write"'
   printf '[step.slow]\nrun = "sleep 77 & sleep 78"\ntimeout = 1\n[step.left]\nrun = "sleep 79 & echo done"\n[step.bad]\nrun = "echo why; exit 3"\n' > "$P/ciforge.toml"
   run slow; ok "timeout" '[ $code = 1 ] && has "stopped after 1s"'
@@ -189,7 +340,7 @@ native)
   PATH=$real; npm install --silent --prefix "$T/pn" pnpm@10 left-pad@1.3.0 >/dev/null 2>&1; ln -s "$T/pn/node_modules/.bin/pnpm" "$nodocker/pnpm"; PATH=$nodocker:/usr/bin:/bin:/usr/sbin:/sbin
   mkdir "$T/pp"; echo '{"name":"pp","version":"1.0.0","dependencies":{"left-pad":"1.3.0"},"scripts":{"test":"node -e \"console.log(require('"'left-pad'"')('"'ok'"',5))\""}}' > "$T/pp/package.json"
   (cd "$T/pp" && "$T/pn/node_modules/.bin/pnpm" install --lockfile-only >/dev/null 2>&1)
-  out=$("$bin" -C "$T/pp" -v test 2>&1); code=$?; ok "pnpm" '[ $code = 0 ] && has "|    ok"'
+  out=$("$bin" -C "$T/pp" -v test 2>&1); code=$?; ok "pnpm" '[ $code = 0 ] && has "    ok"'
   if (PATH=$real; command -v mvn && java -version) >/dev/null 2>&1; then
     m=$T/mv; mkdir -p "$m/src/main/java/x"; v=$(PATH=$real; java -version 2>&1 | sed -n '1s/.*"\([0-9]*\).*/\1/p')
     echo "<project><modelVersion>4.0.0</modelVersion><groupId>x</groupId><artifactId>cf-mv</artifactId><version>1</version><properties><maven.compiler.release>$v</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties><build><plugins><plugin><artifactId>maven-jar-plugin</artifactId><configuration><archive><manifest><mainClass>x.Main</mainClass></manifest></archive></configuration></plugin></plugins></build></project>" > "$m/pom.xml"
@@ -249,6 +400,8 @@ host)
   printf '[worker]\nimage = "host"\n[step.lint]\nrun = "[ ! -e /h ] && [ ! -e /w ] && [ ! -e /host ] && ! touch $HOME/cf-e2e-was-here && ! touch /usr/cf-e2e && touch /tmp/x here && getent hosts registry.npmjs.org host.docker.internal && id -u && grep CapEff /proc/self/status"\npass_env = ["HOME"]\n' > "$P/ciforge.toml"
   run -v lint; ok "steps can't change the machine or see the cache, and have DNS" '[ $code = 0 ] && has "0000000000000000" && has registry.npmjs.org'
   ok "the project folder is untouched" '[ ! -e "$P/here" ] && [ ! -e "$P/dist" ]'
+  printf '[worker]\nimage = "host"\n[step.lint]\ntimeout = 2\npre_run = "export A=1; echo B=2 >> $CIFORGE_ENV"\nrun = "echo $A$B; sleep 30"\nalways = "echo after $CIFORGE_EXIT_CODE $B; id -u; touch /usr/cf-e2e || echo locked"\n' > "$P/ciforge.toml"
+  run lint; ok "always runs after a timeout, with the same limits" '[ $code = 1 ] && has "] 12" && has "after 124 2" && has "] locked" && ! has "] 0"'
   printf '[worker]\nimage = "host"\ntools = ["no-such-tool"]\n' > "$P/ciforge.toml"
   run; ok "a missing tool is named" '[ $code != 0 ] && has no-such-tool'
   ;;
@@ -270,6 +423,11 @@ maven)
   echo 'package x; class Broken {' > "$P/core/src/main/java/x/Broken.java"
   run; ok "a compile error fails and shows why" '[ $code = 1 ] && has "COMPILATION ERROR" && has "- image"'
   rm "$P/core/src/main/java/x/Broken.java"
+  printf '[cache]\nfolder = "%s/shared"\n' "$T" > "$P/ciforge.toml"; run --no-cache
+  "$bin" clean -C "$P" >/dev/null 2>&1; export CIFORGE_CACHE=$T/machine2
+  printf '[maven]\ngoals = ["-o", "verify"]\n[cache]\nfolder = "%s/shared"\n' "$T" > "$P/ciforge.toml"
+  run; ok "another machine gets Maven's downloads, and builds offline" '[ $code = 0 ] && has "2 ran"'
+  rm "$P/ciforge.toml"
   if [ "$(uname)" = Linux ] && command -v mvn >/dev/null; then
     printf '[worker]\nimage = "host"\n' > "$P/ciforge.toml"
     run; out+=$(docker run --rm "$img" 2>&1); ok "builds with the machine's own Maven" '[ $code = 0 ] && has "hello from core"'

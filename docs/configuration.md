@@ -42,8 +42,9 @@ dependencies.
 
 ## `[install]` (Node.js)
 
-`run`, `inputs`, `env`, `pass_env` and `timeout`, as for steps below. `inputs` adds files that install scripts read, such
-as `prisma/**`. `run` replaces the main install only; `prod-deps` keeps its own command.
+`run`, `pre_run`, `post_run`, `always`, `inputs`, `env`, `pass_env` and `timeout`, as for steps below. `inputs` adds files that install scripts read, such
+as `prisma/**`. `run` replaces the main install only; `prod-deps` keeps its own command. `pre_run` and `always` go around both, so a login in `pre_run` works for
+each; `post_run` is for the main install.
 
 ## `[step.NAME]`
 
@@ -52,6 +53,9 @@ Changes a standard step, or adds a new one.
 | Setting | Default | Meaning |
 |---|---|---|
 | `run` | the script of that name | Shell command |
+| `pre_run` | none | Command before `run`. [See below](#before-and-after-a-step) |
+| `post_run` | none | Command after `run` passes |
+| `always` | none | Command at the end, however the step ended |
 | `needs` | none | Steps that must pass first. Their kept files appear in this step |
 | `inputs` | every file that isn't ignored | Only these files, plus `package.json` or `pom.xml`, exist in the step |
 | `outputs` | everything for `build`, else none | Files or folders to keep, such as `dist` or `dist/**`. They go into the image |
@@ -59,7 +63,65 @@ Changes a standard step, or adds a new one.
 | `pass_env` | none | Variables to take from your shell: names, patterns like `"APP_*"`, or `"*"`. See below |
 | `timeout` | 600 | Seconds |
 | `enabled` | `true` | `false` removes the step |
+| `cache` | none | Files and folders that the tool speeds itself up with, such as `.next/cache`. [More](caching.md#keep-a-tools-own-cache) |
 | `if` | always | Run only when this is true, such as `"branch == 'main'"`. [See below](#conditions) |
+
+### Before and after a step
+
+```toml
+[step.test]
+pre_run  = "./create-db.sh"      # before
+# run stays the default, npm run test
+post_run = "npx nyc report"      # only if the tests passed
+always   = "./drop-db.sh"        # passed, failed or timed out
+```
+
+| Setting | Runs | If it fails |
+|---|---|---|
+| `pre_run` | Before `run` | The step fails; `run` and `post_run` don't start |
+| `post_run` | After `run` passes | The step fails |
+| `always` | Last, also when `pre_run` failed | The step's result stays, and ciforge warns |
+
+They belong to the step: same files, same settings, same log. If the step is cached or skipped, none of them run, so put
+something that must happen every time, such as a message, [in a step of its own](#react-to-the-result-of-another-step).
+Changing one of them runs the step again. For slow or shared preparation, use a step and `needs` instead: it is cached
+and can run next to others.
+
+A command fails when its exit code isn't 0. With several lines, only the last one counts, as for `run`. Put `set -e` on the
+first line to stop at the first failure.
+
+`always` can ask how the step ended:
+
+| Variable | Value |
+|---|---|
+| `$CIFORGE_STATUS` | `passed` or `failed` |
+| `$CIFORGE_FAILED_IN` | `pre_run`, `run` or `post_run`; empty if it passed |
+| `$CIFORGE_EXIT_CODE` | Exit code of the part that failed, `124` after a timeout, `0` if it passed |
+
+```toml
+[step.e2e]
+run = "npm run e2e"
+always = '''
+./stop-services.sh
+if [ "$CIFORGE_FAILED_IN" = run ]; then cat e2e.log; fi
+'''
+```
+
+**Sharing values**
+
+| Written in | Reaches |
+|---|---|
+| `export NAME=value` in `pre_run` | `run` and `post_run` |
+| `echo NAME=value >> $CIFORGE_ENV` in `pre_run`, `run` or `post_run` | The parts after it, `always`, and [later steps](#variables-from-one-step-to-the-next) |
+
+`always` starts in a shell of its own, so that it works after a timeout. Use `export` for secrets, since values in
+`$CIFORGE_ENV` are saved in the cache.
+
+- `timeout` covers `pre_run`, `run` and `post_run` together. `always` has 60 seconds of its own.
+- Programs that the step left running are stopped before `always` starts.
+- `always` doesn't run when you press Ctrl-C or the CI job is cancelled.
+- Files that `always` writes aren't kept when the step failed.
+- npm also runs `pretest` and `posttest` scripts around `test` by itself.
 
 ### Conditions
 
@@ -77,6 +139,7 @@ if = "branch == 'main' || tag"
 | `branch` | The Git branch. In a GitHub pull request it is like `12/merge`, so it never equals `main` |
 | `tag` | The Git tag being built, or empty |
 | `os` | `linux` or `mac`: the machine ciforge runs on |
+| `steps.NAME` | How a step in `needs` ended: `passed`, `failed` or `skipped`. [See below](#react-to-the-result-of-another-step) |
 | `env.NAME` | From `ciforge.toml`, else from an earlier step's `$CIFORGE_ENV`, else from your shell |
 
 Use `==`, `!=`, `&&`, `||`, `!` and parentheses, and put text in quotes. A name alone is true unless it is empty, `false`
@@ -86,6 +149,27 @@ or `0`. A variable that isn't set is empty. `pass_env` isn't needed for `if`, on
 - Steps that need a skipped step still run, but get no files or variables from it.
 - The image is skipped when a step that keeps files for it was skipped. To make it anyway, leave that step out of
   `[image] needs`.
+
+#### React to the result of another step
+
+Normally a step is skipped when something it needs failed. If its `if` asks about `steps.NAME`, it waits for everything in
+`needs` to end, and then the `if` decides:
+
+```toml
+[step.alert]
+needs = ["test", "build"]
+if = "steps.test == 'failed' || steps.build == 'failed'"
+run = "./notify-slack.sh"
+pass_env = ["SLACK_URL"]
+```
+
+- `passed` includes cached. `skipped` means its `if` was false, or something before it failed.
+- Every step it asks about has to be in its `needs`.
+- The whole run still fails when a step failed, whatever this step does.
+- It gets no files or variables from a step that failed.
+- It is never cached: whenever its `if` is true, it runs.
+- After a failure ciforge starts no other steps, so some may be `skipped` that would have passed.
+- This works in a step's `if` only, not in `[image]` or `[cache]`.
 
 **Common conditions**
 
@@ -214,7 +298,8 @@ to stay enabled and without its own `outputs`.
 |---|---|---|
 | `enabled` | `true` | `false` stops after the steps |
 | `name` | the project's name | May include a registry and a tag |
-| `base` | `node:22-slim` or `eclipse-temurin:VERSION-jre` | Image to build on |
+| `package` | the root | In a workspace: folder of the package to start, such as `"apps/api"` |
+| `base` | `node:VERSION-slim` (from `.nvmrc`, else 22) or `eclipse-temurin:VERSION-jre` | Image to build on |
 | `include` | none | Source files to add |
 | `cmd` | the `start` script, or the jar | Start command, as a list |
 | `env` | Node.js: `NODE_ENV=production` | Table of variables |
@@ -223,6 +308,10 @@ to stay enabled and without its own `outputs`.
 | `builder` | `"native"` | `"buildkit"` uses your Dockerfile |
 | `dockerfile` | `"Dockerfile"` | For `buildkit` |
 | `run` | none | Your own command, run on your machine instead |
+
+## `[cache]`
+
+Shares results between machines, through a folder or your own storage. See [Caching](caching.md#share-results-between-machines).
 
 ## `[worker]`
 
@@ -246,8 +335,8 @@ and any other command on the machine. If the project's tools aren't installed, c
 
 - **Every installed command works without listing it.** ciforge reruns steps when Node.js, npm, pnpm, Java or Maven is
   upgraded. If another tool's version changes what you build, add it: `tools = ["protoc"]`.
-- **Versions are yours to match.** The machine's Java must be at least the version in `pom.xml`, and Node.js should be the
-  same major version as `[image] base`.
+- **Versions are yours to match.** The machine's Java must be at least the version in `pom.xml`, and Node.js the
+  major version in `.nvmrc` or `.node-version`. ciforge warns if Node.js differs from that or from the image.
 - **The image always gets Linux packages.** `prod-deps` installs them in a standard Linux container, on every system.
 - **On a Mac, a build that keeps compiled Mac programs can't make an image.** ciforge stops and names the file. Use a
   container for such a project.
@@ -278,8 +367,9 @@ ciforge [run|plan|stop|prune|clean|help] [options] [step...]
 | `--push` | Push the image |
 | `--tag TAG` | Tag to use instead of `latest` |
 | `--jobs N` | Steps to run at once |
-| `--no-cache` | Run every step |
-| `-v` | Show the output of steps that pass, without the live view |
+| `--no-cache` | Run every step, without tools' own caches |
+| `-q` | Show only when steps end, and the output of failed ones |
+| `-v` | Show timing details |
 
 `stop` removes the project's worker container and keeps its caches. `clean` also deletes its volume, and the cache of all
 projects.
@@ -296,7 +386,9 @@ Once a day, after a run, ciforge removes what it no longer needs. `ciforge prune
 | npm, pnpm and Maven downloads | Not read for 30 days |
 
 Change the limits with `CIFORGE_CACHE_DAYS` and `CIFORGE_CACHE_GB`. Anything used in the last six hours stays, so a very
-busy machine can go over the size limit for a while. The limit covers step results in `~/.cache/ciforge`, not Docker's
+busy machine can go over the size limit for a while. The limits also apply to a shared `[cache] folder`. They cover step results in `~/.cache/ciforge`, not Docker's
 volumes. ciforge never removes Docker images: on a CI machine, run `docker image prune` now and then for the old ones.
+
+`clean` leaves a shared `[cache]` alone.
 
 The cache is in `~/.cache/ciforge`; set `CIFORGE_CACHE` to move it. `NO_COLOR` and `FORCE_COLOR` control color.

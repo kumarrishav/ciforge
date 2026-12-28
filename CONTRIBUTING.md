@@ -36,6 +36,7 @@ machine's own tools; on a Mac, a Docker volume plays that machine. `native` test
 | `image.blood` | Image layers, config and manifest |
 | `ui.blood` | Live view, plain output and color |
 | `prune.blood` | Removing old results, workers and downloads |
+| `store.blood` | The cache shared between machines, and its contract |
 | `cond.blood` | The `if` language |
 | `env.blood` | Which shell variables a step gets |
 | `glob.blood`, `util.blood` | Patterns, hashing, processes |

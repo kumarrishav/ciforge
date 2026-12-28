@@ -1,5 +1,6 @@
-/// What the user sees while steps run. On a terminal, a block of lines that redraws in place;
-/// anywhere else (CI logs, files, pipes), one plain line per event.
+/// What the user sees while steps run: every line of output as it comes, with the time and its
+/// step. On a terminal, a block with the state of each step stays below it and redraws in place;
+/// anywhere else (CI logs, files, pipes) that block is printed once, at the end.
 namespace ciforge.ui
 
 @derive(Copy, Eq)
@@ -14,9 +15,15 @@ pub struct Row {
     pub note: str = ""
     /// When it started, or 0.
     pub since: u64 = 0
+    /// The file that holds its output so far, how much of it was read, and how many lines shown.
+    priv file: str = ""
+    priv at: u64 = 0
+    priv lines: u64 = 0
+    /// The start of a line that isn't finished yet.
+    priv part: Vec<u8> = []
 }
 
-pub struct Look { pub color: bool = false, pub live: bool = false, pub width: u64 = 80, pub height: u64 = 24 }
+pub struct Look { pub color: bool = false, pub live: bool = false, pub stream: bool = false, pub width: u64 = 80, pub height: u64 = 24 }
 
 pub struct Screen {
     pub look: Look
@@ -26,6 +33,13 @@ pub struct Screen {
     priv frame: u64 = 0
     /// Plain output: when we last said something, so a long step doesn't look stuck.
     priv spoke: u64 = 0
+    /// Lines to print above the block at the next draw.
+    priv waiting: str = ""
+    /// The time of day, and the second it belongs to.
+    priv clock: str = ""
+    priv second: i64 = 0
+    priv wide: u64 = 0
+    priv streamed: bool = false
 }
 
 /// Color: https://no-color.org, then FORCE_COLOR, then "is this a terminal or GitHub's log?".
@@ -41,13 +55,12 @@ priv fn window() -> std.sys.Winsize needs { std.sys.Fs, std.sys.Tty } fails { st
     std.sys.Tty.winsize(fd)?
 }
 
-pub fn Look.detect(verbose: bool) -> Look needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+pub fn Look.detect(quiet: bool) -> Look needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
     let tty = std.sys.Stdio.is_tty(1)
     let term = std.sys.Env.var("TERM") ?? ""
     let color = choose_color(tty, std.sys.Env.var("NO_COLOR") ?? "", std.sys.Env.var("FORCE_COLOR") ?? "", term, std.sys.Env.var("GITHUB_ACTIONS").is_some())
-    let look = Look { color }
-    // step logs are printed in between with -v, which a redrawn block would overwrite
-    if tty && term != "dumb" && !verbose && std.sys.Env.var("CI").is_none() {
+    let look = Look { color, stream: !quiet }
+    if tty && term != "dumb" && std.sys.Env.var("CI").is_none() {
         let found = try window()
         if found is .Ok(size) {
             look.live = size.cols > 39
@@ -62,6 +75,52 @@ pub fn Look.paint(l: Look, c: Color, text: str) -> str {
     if !l.color { return text.clone() }
     let code = match c { .Red => "31", .Green => "32", .Yellow => "33", .Cyan => "36", .Grey => "90", .Bold => "1" }
     "\x1b[${code}m$text\x1b[0m"
+}
+
+/// Each step has its own color. Red is left out, since it means failure.
+priv fn Look.tint(l: Look, i: u64, text: str) -> str {
+    if !l.color { return text.clone() }
+    let codes: Vec<str> = ["36", "35", "33", "34", "32", "96", "95", "93", "94", "92"]
+    "\x1b[${codes[i % codes.len()]}m$text\x1b[0m"
+}
+
+/// Makes a line of a program's output safe to show among others: colors may stay, but nothing
+/// that moves the cursor. Of a progress bar that redraws itself, only the last state is left.
+priv fn tidy(line: str, color: bool) -> str {
+    let end = line.len()
+    while end > 0 && line.byte(end - 1) == '\r' { end -= 1 }
+    let i: u64 = 0
+    for k in 0..end { if line.byte(k) == '\r' { i = k + 1 } }
+    let out = std.bytes.Bytes.new()
+    let styled = false
+    while i < end {
+        let c = line.byte(i)
+        if c == 27 {
+            let from = i
+            i += 1
+            if i >= end { break }
+            let kind = line.byte(i)
+            i += 1
+            if kind == '[' {
+                while i < end && (line.byte(i) < 64 || line.byte(i) > 126) { i += 1 }
+                if i < end && line.byte(i) == 'm' && color {
+                    for k in from..i + 1 { out.push_byte(line.byte(k)) }
+                    styled = true
+                }
+                i += 1
+            } else if kind == ']' {
+                // a title or a link; ends with BEL or ESC backslash
+                while i < end && line.byte(i) != 7 && line.byte(i) != 27 { i += 1 }
+                i += if i < end && line.byte(i) == 27 { 2 } else { 1 }
+            }
+            continue
+        }
+        if c >= 32 && c != 127 || c == '\t' { out.push_byte(c) }
+        i += 1
+    }
+    let text = std.bytes.Bytes.into_str_lossy(move out)
+    if styled { text.push("\x1b[0m") }
+    text
 }
 
 /// At most `width` characters, never cutting one in half.
@@ -104,7 +163,8 @@ pub fn Look.row(l: Look, r: Row, now: u64, frame: u64) -> str {
 
 pub fn Screen.new(look: Look, names: Vec<str>) -> Screen {
     let s = Screen { look: look.clone() }
-    for n in names { s.rows.push(Row { name: n.clone() }) }
+    for n in names { s.rows.push(Row { name: n.clone() }); s.wide = std.num.max(s.wide, n.len() + 2) }
+    s.wide = std.num.min(s.wide, 24)
     // a block taller than the window can't be redrawn in place
     if s.rows.len() + 2 > look.height { s.look.live = false }
     s
@@ -112,11 +172,92 @@ pub fn Screen.new(look: Look, names: Vec<str>) -> Screen {
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) ?? () }
 
+/// Adds a line with the time and the step's name.
+priv fn Screen.line(mut s: Screen, i: u64, text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    // npm and Maven print many empty lines; the saved log keeps them
+    if text.trim().is_empty() { return }
+    let t = std.sys.Clock.wall()
+    let second = t.ns / 1000000000
+    if s.clock.is_empty() || second != s.second {
+        let d = try { std.time.local(t)? } catch { std.sys.IoError { .. } => std.time.at_offset(t, 0) }
+        s.clock = std.time.format_time(d.time)
+        s.second = second
+    }
+    let name = ciforge.pad("[${s.rows[i].name}]", s.wide)
+    s.waiting.push("${s.look.paint(.Grey, s.clock)} ${s.look.tint(i, name)} $text\n")
+    s.streamed = true
+    if !s.look.live { s.flush() }
+}
+
+priv fn Screen.flush(mut s: Screen) needs { std.sys.Stdio } {
+    if s.waiting.is_empty() { return }
+    say(s.waiting)
+    s.waiting = ""
+}
+
+/// Shows what gets written to `file` from now on.
+pub fn Screen.follow(mut s: Screen, i: u64, file: str) { s.rows[i].file = file.clone() }
+
+/// Shows the new output of every running step.
+pub fn Screen.poll(mut s: Screen) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !s.look.stream { return }
+    for i in 0..s.rows.len() {
+        if s.rows[i].status != .Running || s.rows[i].file.is_empty() { continue }
+        let new = std.bytes.Bytes.new()
+        let got = try {
+            let fd = std.sys.Fs.open(s.rows[i].file, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.read_at(fd, s.rows[i].at, 1048576, mut new)?
+        } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { continue }
+        s.rows[i].at += got
+        let all = s.rows[i].part.clone()
+        for b in new.view_of() { all.push(b) }
+        let from: u64 = 0
+        for k in 0..all.len() {
+            if all[k] != '\n' { continue }
+            let one = std.bytes.Bytes.new()
+            for m in from..k { one.push_byte(all[m]) }
+            s.line(i, tidy(std.bytes.Bytes.into_str_lossy(move one), s.look.color))
+            s.rows[i].lines += 1
+            from = k + 1
+        }
+        let left: Vec<u8> = []
+        for m in from..all.len() { left.push(all[m]) }
+        s.rows[i].part = left
+    }
+}
+
+/// Shows what is left of a finished step's log.
+pub fn Screen.rest(mut s: Screen, i: u64, log: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !s.look.stream { return }
+    let lines = log.split("\n")
+    let n = lines.len()
+    if n > 0 && lines[n - 1].is_empty() { n -= 1 }
+    for k in s.rows[i].lines..std.num.max(n, s.rows[i].lines) { s.line(i, tidy(lines[k], s.look.color)) }
+}
+
+/// The last state of every step.
+pub fn Screen.finish(mut s: Screen, now: u64) needs { std.sys.Stdio } {
+    if s.look.live { s.draw(now); return }
+    if !s.look.stream { return }
+    let out = if s.streamed { "\n" } else { "" }
+    for r in s.rows { out.push("${s.look.row(r, now, 0)}\n") }
+    say(out)
+}
+
 /// Records a change. Plain output prints it now; a live block shows it on the next `draw`.
-pub fn Screen.set(mut s: Screen, i: u64, status: Status, note: str, now: u64) needs { std.sys.Stdio } {
+pub fn Screen.set(mut s: Screen, i: u64, status: Status, note: str, now: u64) needs { std.sys.Stdio, std.sys.Clock } {
     s.rows[i].status = status
     s.rows[i].note = note.clone()
     if status == .Running { s.rows[i].since = now }
+    if s.look.stream {
+        s.spoke = now
+        if status == .Running { s.line(i, "${s.look.paint(.Cyan, "▸")} ${s.look.paint(.Bold, tidy(note.replace("\n", " "), false))}") }
+        if status == .Passed { s.line(i, s.look.paint(.Green, "✓ $note")) }
+        if status == .Failed { s.line(i, s.look.paint(.Red, "✗ $note")) }
+        return
+    }
     if !s.look.live && status != .Running && status != .Waiting {
         say("${s.look.row(s.rows[i], now, 0)}\n")
         s.spoke = now
@@ -135,6 +276,8 @@ pub fn Screen.draw(mut s: Screen, now: u64) needs { std.sys.Stdio } {
     }
     let out = ""
     if s.drawn > 0 { out.push("\x1b[${s.drawn}A") }
+    // new output takes the place of the block, which moves down
+    if !s.waiting.is_empty() { out.push("\x1b[J${s.waiting}"); s.waiting = "" }
     // clear to the end of each line after writing it, so nothing flickers
     for r in s.rows { out.push("${s.look.row(r, now, s.frame)}\x1b[K\n") }
     s.drawn = s.rows.len()
@@ -148,9 +291,9 @@ pub fn Look.log(l: Look, log: str, limit: u64) -> str {
     let lines = log.trim().split("\n")
     let from = if limit > 0 && lines.len() > limit { lines.len() - limit } else { 0 }
     let out = ""
-    if from > 0 { out.push("    ${l.paint(.Grey, "... $from earlier lines are in the full log")}\n") }
+    if from > 0 { out.push("    ${l.paint(.Grey, "... $from earlier lines, see ${if l.stream { "above" } else { "the full log" }}")}\n") }
     let bar = l.paint(.Grey, "|")
-    for i in from..lines.len() { out.push("    $bar ${lines[i]}\n") }
+    for i in from..lines.len() { out.push("    $bar ${tidy(lines[i], l.color)}\n") }
     out
 }
 
@@ -176,5 +319,14 @@ test "rows" {
 test "long logs keep the end" {
     let l = Look {}
     assert l.log("a\nb\nc", 0) == "    | a\n    | b\n    | c\n"
-    assert l.log("a\nb\nc", 1) == "    ... 2 earlier lines are in the full log\n    | c\n"
+    assert l.log("a\nb\nc", 1) == "    ... 2 earlier lines, see the full log\n    | c\n"
+}
+
+test "other programs' output" {
+    assert tidy("10%\r50%\r100%\r", true) == "100%"
+    assert tidy("\x1b[2K\x1b[1Ga\x1b[32mb\x1b[0m\x07", false) == "ab"
+    assert tidy("\x1b[32mb", true) == "\x1b[32mb\x1b[0m"
+    assert tidy("\x1b]0;title\x07ok\x1b]8;;http://x\x1b\\link", false) == "oklink"
+    assert tidy("é\tü", false) == "é\tü"
+    assert tidy("\x1b[", true) == ""
 }

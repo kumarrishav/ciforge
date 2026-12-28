@@ -12,6 +12,9 @@ pub struct File {
     pub ignored: bool = false
 }
 
+/// One package of an npm or pnpm workspace.
+pub struct Package { pub dir: str, pub info: Project }
+
 pub struct Project {
     pub root: str
     pub name: str
@@ -25,9 +28,25 @@ pub struct Project {
     pub has_deps: bool = false
     pub has_prod_deps: bool = false
     pub main: str = ""
+    /// Node major version the project asks for, or 0.
+    pub node: u64 = 0
+    /// `dependencies` and `optionalDependencies`, as written.
+    pub prod_names: str = ""
     /// Everything in package.json that can change what an install produces.
     pub install_facts: Vec<str> = []
     pub files: Vec<File> = []
+    pub workspace: bool = false
+    pub packages: Vec<Package> = []
+}
+
+/// Runs a script of package.json. In a workspace whose root doesn't have the script, runs it in
+/// every package that does.
+pub fn Project.script_cmd(p: Project, name: str) -> Option<str> {
+    if p.script(name).is_some() { return .Some("${p.pm} run $name") }
+    for k in p.packages {
+        if k.info.script(name).is_some() { return .Some(if p.pm == "pnpm" { "pnpm -r run $name" } else { "npm run $name --workspaces --if-present" }) }
+    }
+    .None
 }
 
 pub fn Project.script(p: Project, name: str) -> Option<str> {
@@ -109,7 +128,7 @@ priv fn read_package(text: str, mut p: Project) fails { std.json.Bad } {
             let raw = std.text.from_utf8_slice(v.raw()?) ?? ""
             p.install_facts.push("$f=$raw")
             let some = raw.contains(":")
-            if some && (f == "dependencies" || f == "optionalDependencies") { p.has_prod_deps = true }
+            if some && (f == "dependencies" || f == "optionalDependencies") { p.has_prod_deps = true; p.prod_names.push(raw) }
             if some && f.ends_with("ependencies") { p.has_deps = true }
         }
     }
@@ -124,6 +143,96 @@ priv fn read_package(text: str, mut p: Project) fails { std.json.Bad } {
             p.scripts.push((k, v))
         }
     }
+}
+
+/// "20", "v20.11.1" and "lts/iron" name a version; "lts/*" and ">=20" don't.
+pub fn node_major(text: str) -> u64 {
+    let t = text.trim()
+    for l in [("lts/hydrogen", 18u64), ("lts/iron", 20), ("lts/jod", 22), ("lts/krypton", 24)] {
+        let (name, v) = l
+        if t.lower() == name { return v }
+    }
+    if t.starts_with("v") { t = t[1..].clone() }
+    std.num.parse_u64(t[0..(t.find(".") ?? t.len())].clone()) ?? 0
+}
+
+/// The list under `packages:` in pnpm-workspace.yaml.
+priv fn yaml_packages(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let on = false
+    for l in text.split("\n") {
+        let t = l.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("packages:") {
+            on = true
+            if t.contains("[") { return quoted(t) }
+            continue
+        }
+        if !on { continue }
+        if !t.starts_with("-") { break }
+        let v = t[1..].trim()
+        let q = quoted(v)
+        out.push(if q.is_empty() { v.split(" #")[0].trim().clone() } else { q[0].clone() })
+    }
+    out
+}
+
+/// Every quoted string.
+priv fn quoted(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '"' || c == '\'' {
+            let end = i + 1
+            while end < text.len() && text.byte(end) != c { end += 1 }
+            if end >= text.len() { break }
+            out.push(text[i + 1..end].clone())
+            i = end
+        }
+        i += 1
+    }
+    out
+}
+
+/// Finds the workspace's packages among the files.
+priv fn find_packages(mut p: Project) fails { ciforge.Error } {
+    let globs: Vec<str> = []
+    if p.pm == "pnpm" {
+        for f in p.files { if f.path == "pnpm-workspace.yaml" { globs = yaml_packages(std.text.from_utf8_slice(f.data) ?? "") } }
+    } else {
+        for f in p.install_facts {
+            // a list, or a table with the list under `packages`
+            if f.starts_with("workspaces=") { let from = f.find("[") ?? continue; globs = quoted(f[from..(f.find_from("]", from) ?? f.len())].clone()) }
+        }
+    }
+    for f in p.files {
+        if !f.path.ends_with("/package.json") { continue }
+        let dir = f.path[0..f.path.len() - 13].clone()
+        let hit = false
+        for g in globs {
+            if g.starts_with("!") { if ciforge.glob.exact(g[1..].clone(), dir) { hit = false } }
+            else if ciforge.glob.exact(g, dir) { hit = true }
+        }
+        if !hit { continue }
+        let info = Project { root: "", name: dir.clone(), pm: p.pm.clone() }
+        try { read_package(std.text.from_utf8_slice(f.data) ?? "", mut info)? } catch { std.json.Bad { .. } => fail ciforge.Error { what: "${f.path} is not valid JSON" } }
+        for x in info.install_facts { p.install_facts.push("$dir:$x") }
+        p.install_facts.push("$dir:name=${info.name}")
+        p.packages.push(Package { dir, info })
+    }
+    // even without other dependencies, the packages have to be linked to each other
+    if !p.packages.is_empty() { p.has_deps = true; p.has_prod_deps = true }
+}
+
+/// `npm ci` also runs the project's own `prepare` script, but the sources aren't there yet, and in
+/// production neither are tools like husky. Says whether to leave it out.
+pub fn Project.skip_prepare(p: Project, prod: bool) -> bool {
+    let body = p.script("prepare") ?? return false
+    let word = body.trim().split(" ")[0].clone()
+    if prod { return !p.prod_names.contains("\"$word\"") }
+    // the project's own build, which has a step of its own
+    "npm pnpm yarn tsc tsup rollup vite unbuild".split(" ").contains(word)
 }
 
 /// Text between `<tag>` and `</tag>`, first match.
@@ -177,13 +286,17 @@ priv fn open_node(root: str) -> Project needs { std.sys.Fs } fails { ciforge.Err
     let (pm, lockfile) = if ciforge.exists("$root/pnpm-lock.yaml") { ("pnpm", "pnpm-lock.yaml") }
         else if ciforge.exists("$root/package-lock.json") { ("npm", "package-lock.json") }
         else if ciforge.exists("$root/npm-shrinkwrap.json") { ("npm", "npm-shrinkwrap.json") }
+        else if ciforge.exists("$root/yarn.lock") || ciforge.exists("$root/bun.lock") || ciforge.exists("$root/bun.lockb") {
+            fail ciforge.Error { what: "ciforge installs with npm or pnpm, and this project uses ${if ciforge.exists("$root/yarn.lock") { "Yarn" } else { "Bun" }}. `pnpm import` turns a Yarn lockfile into pnpm-lock.yaml; `npm install` makes a package-lock.json" }
+        }
         else { fail ciforge.Error { what: "no package-lock.json or pnpm-lock.yaml in $root. Commit a lockfile so every build installs the same versions" } }
     let p = Project { root: root.clone(), name: "app", pm, lockfile }
     try { read_package(pj, mut p)? } catch { std.json.Bad { .. } => fail ciforge.Error { what: "package.json is not valid JSON" } }
-    let ws = false
-    for f in p.install_facts { if f.starts_with("workspaces=") { ws = true } }
-    if ciforge.read_opt("$root/pnpm-workspace.yaml") is .Some(y) { if y.contains("packages:") { ws = true } }
-    if ws { fail ciforge.Error { what: "npm and pnpm workspaces (monorepos) are not supported yet" } }
+    for f in [".nvmrc", ".node-version"] {
+        if p.node == 0 { if ciforge.read_opt("$root/$f") is .Some(v) { p.node = node_major(v) } }
+    }
+    for f in p.install_facts { if f.starts_with("workspaces=") && p.pm == "npm" { p.workspace = true } }
+    if p.pm == "pnpm" { if ciforge.read_opt("$root/pnpm-workspace.yaml") is .Some(y) { if !yaml_packages(y).is_empty() { p.workspace = true } } }
     p
 }
 
@@ -205,13 +318,14 @@ pub fn open(root: str, c: ciforge.config.Config) -> Project needs { std.sys.Fs, 
     let loaded = std.tasks.par_map_dynamic(paths, 16) { x => load(root, x) }
     for f in move loaded {
         if f is .Some(file) {
-            if file.path != "ciforge.toml" {
+            if file.path != "ciforge.toml" && (c.cache.folder.is_empty() || !file.path.starts_with("${c.cache.folder.replace("./", "")}/")) {
                 let own = file.clone()
                 own.ignored = ciforge.glob.any(c.ignore, own.path)
                 p.files.push(own)
             }
         }
     }
+    if p.workspace { find_packages(mut p)? }
     p
 }
 
@@ -266,4 +380,35 @@ pub fn tree_tar(files: Vec<File>, pick: Vec<u64>) -> Vec<u8> fails { ciforge.Err
         tar.Writer.finish(move w, mut out)?
     } catch { _ => fail ciforge.Error { what: "cannot pack the source files (is a file name unusually long or odd?)" } }
     out
+}
+
+test "node versions" {
+    assert node_major("20\n") == 20 && node_major("v22.11.0") == 22 && node_major("lts/Iron") == 20
+    assert node_major("lts/*") == 0 && node_major("node") == 0 && node_major(">=20") == 0
+}
+
+test "prepare scripts" {
+    let p = Project { root: "/", name: "x", pm: "npm", prod_names: "{\"patch-package\": \"8\"}" }
+    p.scripts = [("prepare", "husky")]
+    assert p.skip_prepare(true) && !p.skip_prepare(false)
+    p.scripts = [("prepare", "npm run build")]
+    assert p.skip_prepare(true) && p.skip_prepare(false)
+    p.scripts = [("prepare", "patch-package")]
+    assert !p.skip_prepare(true) && !p.skip_prepare(false)
+    p.scripts = []
+    assert !p.skip_prepare(true)
+}
+
+test "workspace packages" {
+    assert std.text.join(yaml_packages("# x\npackages:\n  - 'apps/*'\n  - libs/a # one\n  - \"!apps/old\"\ncatalog:\n  - no\n"), " ") == "apps/* libs/a !apps/old"
+    assert yaml_packages("onlyBuiltDependencies:\n  - esbuild\n").is_empty()
+    let p = Project { root: "/", name: "x", pm: "npm", workspace: true }
+    p.install_facts = ["workspaces={\"packages\": [\"packages/*\", \"!packages/old\"]}"]
+    for f in ["packages/a/package.json", "packages/old/package.json", "packages/a/test/fixture/package.json", "other/package.json"] {
+        p.files.push(File { path: f.clone(), data: std.bytes.of_str("{\"name\": \"n\", \"scripts\": {\"build\": \"x\"}}") })
+    }
+    find_packages(mut p)?
+    assert p.packages.len() == 1 && p.packages[0].dir == "packages/a"
+    assert (p.script_cmd("build") ?? "") == "npm run build --workspaces --if-present"
+    assert p.script_cmd("lint").is_none()
 }

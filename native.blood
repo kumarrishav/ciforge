@@ -56,21 +56,44 @@ die() { echo "ciforge: $*" >&2; exit 97; }
 R=$D/work; mkdir -p "$R"
 cd "$D/app" || exit 97
 touch "$D/stamp"
-# a process group of its own, so that a timeout or Ctrl-C also stops what the step started
-set -m
-c=$CIFORGE_CMD; unset CIFORGE_CMD
-sh -c "$c" < /dev/null &
-step=$!
-( sleep "$limit"; touch "$D/late"; kill -TERM -- "-$step"; sleep 5; kill -KILL -- "-$step" ) > /dev/null 2>&1 < /dev/null &
-guard=$!
+c=$CIFORGE_CMD ending=${CIFORGE_ENDING:-} always=${CIFORGE_ALWAYS:-}; unset CIFORGE_CMD CIFORGE_ENDING CIFORGE_ALWAYS
+step= guard=
 trap 'kill -KILL -- "-$step" "-$guard" 2>/dev/null; exit 130' INT TERM HUP
-wait "$step"; rc=$?
-{ kill -KILL -- "-$guard"; kill -KILL -- "-$step"; wait "$guard"; } 2>/dev/null
+# guarded SECONDS COMMAND: a process group of its own, so that a timeout or Ctrl-C also stops what
+# the command started
+guarded() {
+  rm -f "$D/late"
+  set -m
+  sh -c "$2" < /dev/null &
+  step=$!
+  ( sleep "$1"; touch "$D/late"; kill -TERM -- "-$step"; sleep 5; kill -KILL -- "-$step" ) > /dev/null 2>&1 < /dev/null &
+  guard=$!
+  # without this, bash reports each finished job
+  set +m
+  wait "$step"; rc=$?
+  { kill -KILL -- "-$guard"; kill -KILL -- "-$step"; wait "$guard"; } 2>/dev/null
+  [ ! -e "$D/late" ] || rc=124
+}
+guarded "$limit" "$c"
+if [ -e "$D/late" ]; then echo "ciforge: stopped after ${limit}s (raise \`timeout\` to allow longer)" >&2; fi
+if [ -n "$ending" ]; then
+  run_always() { guarded 60 "$1"; return $rc; }
+  eval "$ending"
+  ending "$rc" "$D/tmp/ciforge-part"
+  rc=$ended
+fi
 trap - INT TERM HUP
-set +m
-if [ -e "$D/late" ]; then echo "ciforge: stopped after ${limit}s (raise \`timeout\` to allow longer)" >&2; exit 124; fi
 [ $rc -eq 0 ] || exit $rc
 set -eu -o pipefail
+# taken out before anything is collected, so it never ends up in an image
+if [ -s "$D/keep" ]; then
+  while read -r id path; do
+    [ -e "$path" ] || continue
+    mkdir -p "$D/new-$id"; mv "$path" "$D/new-$id/x"
+    mv "$D/../../kept/$id" "$D/old-$id" 2>/dev/null || true
+    mv "$D/new-$id" "$D/../../kept/$id" 2>/dev/null || true
+  done < "$D/keep"
+fi
 as_step() { "$@"; }
 own() { :; }
 # tells ciforge what to keep: LIST holds paths below DIR, separated by zero bytes
@@ -81,7 +104,11 @@ pack() { [ ! -s "$2" ] || printf '%s\n' "$3" "$1" "$2" >> "$D/kept"; }
 priv const TAIL: str = r#"
 case $collect in
   jar) runnable_jar "$@";;
-  all) find . -mindepth 1 \( -path ./node_modules -o -name .DS_Store \) -prune -o -newercm "$D/stamp" -print0 > "$R/list"; pack "$PWD" "$R/list" own;;
+  all)
+    # everything except installed packages; a node_modules that the build made stays
+    skip=(-path ./node_modules -o -name .DS_Store)
+    if [ -s "$D/modules" ]; then while IFS= read -r m; do skip+=(-o -path "./$m/node_modules"); done < "$D/modules"; fi
+    find . -mindepth 1 \( "${skip[@]}" \) -prune -o -newercm "$D/stamp" -print0 > "$R/list"; pack "$PWD" "$R/list" own;;
   list)
     : > "$R/list"
     for o in "$@"; do
@@ -160,7 +187,8 @@ priv fn environment(p: Place, j: ciforge.worker.Job, dir: str) -> Vec<str> {
     if j.maven { env.push("MAVEN_ARGS=-Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-gav") }
     env = ciforge.env.over(env, j.env)
     env = ciforge.env.over(env, named(p.shell, j.pass_env))
-    ciforge.env.over(env, ["CIFORGE_CMD=${j.cmd}"])
+    env = ciforge.env.over(env, ["CIFORGE_CMD=${j.cmd}"])
+    if j.ending.is_empty() { env } else { ciforge.env.over(env, ["CIFORGE_ENDING=${j.ending}", "CIFORGE_ALWAYS=${j.always}"]) }
 }
 
 /// 1 = macOS program, 2 = Linux program, 0 = anything else.
@@ -227,7 +255,7 @@ priv fn pack(p: Place, dir: str, jar: bool, mut r: Result) needs { std.sys.Fs } 
 }
 
 pub fn prepare(p: Place) needs { std.sys.Fs } fails { ciforge.Error } {
-    for d in ["src", "deps", "run", "trash", "gz"] { ciforge.mkdirs("${p.dir}/$d")? }
+    for d in ["src", "deps", "run", "trash", "gz", "kept"] { ciforge.mkdirs("${p.dir}/$d")? }
 }
 
 /// Runs one step. `step` is its name, `at` its number in the plan.
@@ -246,20 +274,41 @@ pub fn exec(p: Place, j: ciforge.worker.Job, step: str, at: u64) -> Result needs
         if !ciforge.exists(from) { fail ciforge.Error { what: "installed dependencies disappeared; run again" } }
         ciforge.prune.touch(from)
         clone("$from/node_modules", "$dir/app/node_modules")?
+        for k in j.packages {
+            if !ciforge.exists("$from/$k/node_modules") { continue }
+            ciforge.mkdirs("$dir/app/$k")?
+            clone("$from/$k/node_modules", "$dir/app/$k/node_modules")?
+        }
     }
     for u in j.uses { untar("${p.cache}/blobs/$u", "$dir/app")? }
 
+    if !j.packages.is_empty() { ciforge.write_atomic("$dir/modules", "m", std.bytes.of_str("${std.text.join(j.packages, "\n")}\n"))? }
+    if !j.kept.is_empty() {
+        for k in j.kept {
+            let cut = k.find(" ") ?? continue
+            let from = "${p.dir}/kept/${k[0..cut].clone()}"
+            let to = "$dir/app/${k[cut + 1..k.len()].clone()}"
+            if !ciforge.exists("$from/x") { continue }
+            ciforge.prune.touch(from)
+            quiet_remove(to)
+            ciforge.mkdirs(to[0..(to.rfind("/") ?? to.len())].clone())?
+            clone("$from/x", to)?
+        }
+        ciforge.write_atomic("$dir/keep", "k", std.bytes.of_str("${std.text.join(j.kept, "\n")}\n"))?
+    }
     let a: Vec<str> = ["bash", "-c", "$HEAD${ciforge.worker.JAR_SCRIPT}$TAIL", "ciforge-step", "$dir", "${j.timeout}", "${j.collect}"]
     for o in j.outputs { a.push(o.clone()) }
-    let cmd = ciforge.command(a)
-    cmd.stderr = std.sys.Stream.MergeStdout
-    cmd.env = Option.Some(environment(p, j, dir))
-    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => fail ciforge.Error { what: "cannot start bash" } }
+    let out = ciforge.run_streamed(a, "", .Some(environment(p, j, dir)), j.live)?
     let r = Result { out }
     if !ciforge.succeeded(r.out) { return r }
     if j.collect == "deps" {
         ciforge.mkdirs("$dir/app/node_modules")?
         ciforge.mkdirs("$dir/deps")?
+        for k in j.packages {
+            if !ciforge.exists("$dir/app/$k/node_modules") { continue }
+            ciforge.mkdirs("$dir/deps/$k")?
+            if !rename("$dir/app/$k/node_modules", "$dir/deps/$k/node_modules") { r.problem = "cannot keep $k/node_modules" }
+        }
         let moved = rename("$dir/app/node_modules", "$dir/deps/node_modules") && rename("$dir/deps", deps_dir)
         if !moved && !ciforge.exists(deps_dir) { r.problem = "cannot keep node_modules" }
         ciforge.prune.touch(deps_dir)

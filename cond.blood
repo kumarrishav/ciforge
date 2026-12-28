@@ -1,12 +1,12 @@
 /// The small language of `if`: comparisons of names and quoted text, joined with `&&`, `||`, `!`
-/// and parentheses. Names are `branch`, `tag`, `os` and `env.NAME`.
+/// and parentheses. Names are `branch`, `tag`, `os`, `env.NAME` and `steps.NAME`.
 namespace ciforge.cond
 
 priv struct Reader { toks: Vec<str>, at: u64 = 0, vals: Vec<str> }
 
 priv fn wrong(what: str) -> ciforge.Error { ciforge.Error { what: what.clone() } }
 
-priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' }
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || c == ':' }
 
 /// Quoted text comes out with a leading `'`.
 priv fn tokens(text: str) -> Vec<str> fails { ciforge.Error } {
@@ -44,7 +44,7 @@ priv fn yes(v: str) -> bool { !v.is_empty() && v != "false" && v != "0" }
 
 priv fn as_text(b: bool) -> str { if b { "true" } else { "" } }
 
-priv fn is_name(t: str) -> bool { t == "branch" || t == "tag" || t == "os" || (t.starts_with("env.") && t.len() > 4) }
+priv fn is_name(t: str) -> bool { t == "branch" || t == "tag" || t == "os" || (t.starts_with("env.") && t.len() > 4) || (t.starts_with("steps.") && t.len() > 6) }
 
 priv fn Reader.value(mut r: Reader) -> str fails { ciforge.Error } {
     if r.at >= r.toks.len() { fail wrong("something is missing at the end") }
@@ -58,7 +58,7 @@ priv fn Reader.value(mut r: Reader) -> str fails { ciforge.Error } {
         r.at += 1
         return v
     }
-    if !is_name(t) { fail wrong("`$t` isn't known; use branch, tag, os or env.NAME, and put text in quotes") }
+    if !is_name(t) { fail wrong("`$t` isn't known; use branch, tag, os, env.NAME or steps.NAME, and put text in quotes") }
     look_up(r.vals, t) ?? ""
 }
 
@@ -120,6 +120,13 @@ pub fn names(text: str) -> Vec<str> {
     out
 }
 
+/// The steps whose result `text` asks about.
+pub fn steps_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names(text) { if n.starts_with("steps.") { out.push(n[6..n.len()].clone()) } }
+    out
+}
+
 /// Where the names of one `if` get their values. Variables of earlier steps go between the two.
 pub struct Values { pub fixed: Vec<str> = [], pub shell: Vec<str> = [] }
 
@@ -138,6 +145,7 @@ pub fn Values.of(known: Vec<str>, env: Vec<str>, pass_env: Vec<str>) -> Values {
 /// The answer, if it can be known before anything runs. `alone` means no earlier step could set
 /// a variable.
 pub fn early(text: str, v: Values, alone: bool) -> Option<bool> fails { ciforge.Error } {
+    if !steps_in(text).is_empty() { return .None }
     if !alone { for n in names(text) { if n.starts_with("env.") && look_up(v.fixed, n).is_none() { return .None } } }
     .Some(later(text, v, [])?)
 }
@@ -173,4 +181,12 @@ test "where if values come from" {
     assert early("branch == 'main' && env.T == 'toml' && env.P == 'passed'", v, false)? == .Some(true)
     assert later("env.X == 'step' && env.T == 'toml'", v, ["X=step", "T=step"])?
     assert later("env.X == 'shell'", v, [])?
+}
+
+test "results of other steps" {
+    assert std.text.join(steps_in("steps.test:unit == 'failed' || steps.b-1 != 'passed' && env.X"), " ") == "test:unit b-1"
+    let v = Values {}
+    assert early("steps.a == 'failed'", v, true)?.is_none()
+    v.fixed.push("steps.a=failed")
+    assert later("steps.a == 'failed'", v, [])? && !later("steps.a == 'passed'", v, [])?
 }

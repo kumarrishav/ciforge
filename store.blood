@@ -1,0 +1,325 @@
+/// A cache shared between machines: a folder, or two commands that talk to any storage.
+///
+/// The contract, also in docs/caching.md:
+/// - `v1/steps/KEY`, `v1/bases/KEY` and `v1/deps/KEY` are small files that never change.
+///   `v1/kept/KEY` is one that is replaced. They name the archives they need.
+/// - `v1/have/SHA256` says that an archive was stored. Only used with commands.
+/// - `v1/blobs/SHA256` is an archive, named after its own content and checked on arrival.
+/// - Archives are stored before the file that names them.
+/// - Anything may disappear at any time. That costs time, never correctness.
+namespace ciforge.store
+
+pub struct Store {
+    /// Absolute path, or empty when commands are used.
+    pub folder: str = ""
+    pub get: str = ""
+    pub put: str = ""
+    pub root: str = ""
+    pub cache: str = ""
+    pub run_tag: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Got { Hit, Miss, Late, Broken }
+
+/// Where installed dependencies and kept folders are: on this machine, or inside the worker.
+pub struct Shelf {
+    /// `docker exec NAME`, or empty.
+    pub prefix: Vec<str> = []
+    pub dir: str = ""
+    pub blobs: str = ""
+    pub owner: str = ""
+}
+
+/// Something to store once the steps are done.
+pub struct Save {
+    /// `steps`, `bases`, `deps` or `kept`.
+    pub kind: str
+    pub key: str
+    /// `steps` and `bases`: a small file, and the archives it names.
+    pub blobs: Vec<str> = []
+    pub text: str = ""
+    /// Others: the folder to pack.
+    pub dir: str = ""
+    /// Not stored again while this stays the same; empty = always.
+    pub stamp: str = ""
+    /// Other steps may still be writing there, so wait until all are done.
+    pub last: bool = false
+}
+
+pub struct Saved { pub count: u64 = 0, pub problem: str = "" }
+
+priv const COMMON: str = r#"
+set -u
+sum() { if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi | cut -c1-64; }
+limited() {
+  if command -v timeout > /dev/null; then timeout -k 5 "$@"
+  elif command -v perl > /dev/null; then perl -e 'alarm shift; exec @ARGV' "$@"
+  else shift; "$@"; fi
+}
+"#
+
+/// $1 destination, $2 folder, $3 seconds, $4 expected SHA-256 or empty. Exit 0 hit, 1 miss, 2 too
+/// slow, 3 the command can't run.
+priv const GET: str = r#"
+to=$1 folder=$2 limit=$3 want=$4; tmp=$to.$$.part
+trap 'rm -f "$tmp"' EXIT
+if [ -n "$folder" ]; then
+  from=$folder/$CIFORGE_KEY
+  [ -f "$from" ] || exit 1
+  # a link costs nothing; it only works on the same disk
+  ln "$from" "$tmp" 2>/dev/null || cp "$from" "$tmp" 2>/dev/null || exit 1
+  touch -c "$from" 2>/dev/null
+else
+  cmd=$CIFORGE_RUN; unset CIFORGE_RUN
+  CIFORGE_FILE=$tmp limited "$limit" sh -c "$cmd" < /dev/null
+  rc=$?
+  case $rc in 0) ;; 124|137|142) exit 2;; 126|127) exit 3;; *) exit 1;; esac
+fi
+[ -s "$tmp" ] || exit 1
+[ -z "$want" ] || [ "$(sum < "$tmp")" = "$want" ] || { echo "damaged: $CIFORGE_KEY"; exit 1; }
+mv -f "$tmp" "$to"
+"#
+
+/// $1 file, $2 folder, $3 seconds, $4 `replace` or empty.
+priv const PUT: str = r#"
+file=$1 folder=$2 limit=$3 how=$4
+if [ -n "$folder" ]; then
+  to=$folder/$CIFORGE_KEY
+  if [ -z "$how" ] && [ -f "$to" ]; then touch -c "$to"; exit 0; fi
+  mkdir -p "${to%/*}" || exit 1
+  ln "$file" "$to.$$" 2>/dev/null || cp "$file" "$to.$$" || { rm -f "$to.$$"; exit 1; }
+  mv -f "$to.$$" "$to"
+else
+  cmd=$CIFORGE_RUN; unset CIFORGE_RUN
+  CIFORGE_FILE=$file limited "$limit" sh -c "$cmd" < /dev/null
+fi
+"#
+
+/// $1 folder, $2 where archives go, $3 owner. Prints hash and size.
+priv const PACK: str = r#"
+set -e -o pipefail
+[ -d "$1" ] || exit 1
+export COPYFILE_DISABLE=1
+z="gzip -n -1"; if command -v pigz > /dev/null; then z="pigz -n -1"; fi
+t=$2/pack-$$.tmp; trap 'rm -f "$t"' EXIT
+tar -C "$1" --exclude ./.locks -cf - . | $z > "$t"
+h=$(sum < "$t"); n=$(wc -c < "$t")
+[ -z "$3" ] || chown "$3" "$t"
+mv -f "$t" "$2/$h"; echo "$h" $n
+"#
+
+/// $1 archive, $2 folder to make, $3 owner.
+priv const UNPACK: str = r#"
+set -e
+[ ! -d "$2" ] || exit 0
+mkdir -p "${2%/*}"
+t=$(mktemp -d "$2.XXXXXX"); trap 'rm -rf "$t"' EXIT
+tar -xzf "$1" -C "$t"
+if [ -n "$3" ]; then
+  u=1000; if [ -d /h ] && [ "${3%%:*}" != 0 ]; then u=${3%%:*}; fi
+  chown -R "$u:$u" "$t"
+fi
+chmod 755 "$t"; mv "$t" "$2"
+"#
+
+/// $1 folder, $2 days, $3 GiB. At most once a day.
+priv const TRIM: str = r#"
+cd "$1/v1" 2>/dev/null || exit 0
+[ -z "$(find trimmed -mmin -1440 2>/dev/null)" ] || exit 0
+touch trimmed
+find . -type f ! -name trimmed -mmin +$(($2 * 1440 + 360)) -exec rm -f {} +
+find . -type f ! -name trimmed -print0 | { xargs -0 stat -c '%Y %s %n' 2>/dev/null || find . -type f ! -name trimmed -print0 | xargs -0 stat -f '%m %z %N'; } |
+  sort -rn | awk -v max="$3" '{ t += $2; if (t > max * 1073741824) print $3 }' | while IFS= read -r f; do rm -f -- "$f"; done
+"#
+
+/// Runs a script with `CIFORGE_KEY` and the user's command set. Returns exit code and output.
+priv fn script(s: Store, body: str, key: str, command: str, args: Vec<str>) -> (u64, str) needs { std.sys.Process } {
+    let a: Vec<str> = ["env", "CIFORGE_KEY=$key", "CIFORGE_RUN=$command", "bash", "-c", "$COMMON$body", "ciforge-store"]
+    for x in args { a.push(x.clone()) }
+    let cmd = ciforge.command(a)
+    cmd.cwd = s.root.clone()
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let o = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return (3, "cannot start bash") }
+    let code: u64 = match o.status { .Code { code: c } => c.to_u64(), _ => 1 }
+    (code, o.stdout.trim().clone())
+}
+
+/// The last line says what went wrong, in most tools.
+priv fn last_line(s: str) -> str {
+    let l = s.trim().split("\n")
+    l[l.len() - 1].clone()
+}
+
+pub fn Store.fetch(s: Store, key: str, to: str, want: str) -> (Got, str) needs { std.sys.Process } {
+    let (code, out) = script(s, GET, "v1/$key", s.get, ["$to", "${s.folder}", if want.is_empty() { "30" } else { "300" }, "$want"])
+    let got = if code == 0 { Got.Hit } else if code == 2 { Got.Late } else if code == 3 { Got.Broken } else { Got.Miss }
+    (got, last_line(out))
+}
+
+priv fn Store.send(s: Store, key: str, file: str, replace: bool) -> str needs { std.sys.Process } {
+    let (code, out) = script(s, PUT, "v1/$key", s.put, ["$file", "${s.folder}", "600", if replace { "replace" } else { "" }])
+    if code == 0 { return "" }
+    let l = last_line(out)
+    if l.is_empty() { "it stopped with exit code $code" } else { l }
+}
+
+/// Gets a small file's text. Kept out of `cache/steps` until its archives are known to be fine.
+pub fn Store.read(s: Store, key: str) -> (Got, str) needs { std.sys.Fs, std.sys.Process } {
+    let to = "${s.cache}/tmp/${s.run_tag}-${key.replace("/", "-")}"
+    let (got, why) = s.fetch(key, to, "")
+    if got != Got.Hit { return (got, why) }
+    let text = ciforge.read_opt(to) ?? ""
+    let _ = try { std.sys.Fs.remove(to)? } catch { std.sys.IoError { .. } => () }
+    if text.is_empty() { (Got.Miss, "") } else { (Got.Hit, text) }
+}
+
+/// Makes sure an archive is in the local cache.
+pub fn Store.blob(s: Store, sha: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let to = "${s.cache}/blobs/$sha"
+    if ciforge.exists(to) { return true }
+    let (got, _) = s.fetch("blobs/$sha", to, sha)
+    got == Got.Hit
+}
+
+priv fn Shelf.run(h: Shelf, body: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { ciforge.Error } {
+    let a = h.prefix.clone()
+    for x in ["bash", "-c", "$COMMON$body", "ciforge-store"] { a.push(x.clone()) }
+    for x in args { a.push(x.clone()) }
+    ciforge.run(a, "")?
+}
+
+pub fn Shelf.has(h: Shelf, dir: str) -> bool needs { std.sys.Process } fails { ciforge.Error } {
+    ciforge.succeeded(h.run("[ -d \"$$1\" ]", ["${h.dir}/$dir"])?)
+}
+
+pub fn Shelf.drop_dir(h: Shelf, dir: str) needs { std.sys.Process } fails { ciforge.Error } {
+    let _ = h.run("rm -rf -- \"$$1\"", ["${h.dir}/$dir"])?
+}
+
+/// `HASH SIZE STAMP`, or nothing.
+priv fn pointer(text: str) -> Vec<str> {
+    let f = text.trim().split(" ")
+    let out: Vec<str> = []
+    if f.len() < 2 || f[0].len() != 64 { return out }
+    for x in f { out.push(x.clone()) }
+    out
+}
+
+/// Brings back a folder that isn't on this machine. False if it's there already or not stored.
+pub fn Store.restore(s: Store, h: Shelf, kind: str, key: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { ciforge.Error } {
+    if h.has(dir)? { return false }
+    let (got, text) = s.read("$kind/$key")
+    if got != Got.Hit { return false }
+    let p = pointer(text)
+    if p.is_empty() || !s.blob(p[0]) { return false }
+    let o = h.run(UNPACK, ["${h.blobs}/${p[0]}", "${h.dir}/$dir", "${h.owner}"])?
+    ciforge.succeeded(o)
+}
+
+/// An archive is big, so first ask whether it's there. A folder can simply look.
+priv fn Store.send_blob(s: Store, sha: str, gone: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } {
+    let ask = s.folder.is_empty() && !gone.contains(sha)
+    if ask {
+        let (got, _) = s.read("have/$sha")
+        if got == Got.Hit { return "" }
+    }
+    let bad = s.send("blobs/$sha", "${s.cache}/blobs/$sha", false)
+    if !bad.is_empty() || !s.folder.is_empty() { return bad }
+    s.send_text("have/$sha", "yes\n", true)
+}
+
+priv fn Store.send_text(s: Store, key: str, text: str, replace: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let file = "${s.cache}/tmp/${s.run_tag}-put-${key.replace("/", "-")}"
+    try { ciforge.write_atomic(file, "s", std.bytes.of_str(text))? } catch { ciforge.Error { what } => return what }
+    let bad = s.send(key, file, replace)
+    let _ = try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { .. } => () }
+    bad
+}
+
+/// Whether something new was stored, and what went wrong.
+pub fn Store.save_one(s: Store, h: Shelf, w: Save, gone: Vec<str>) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    if !w.text.is_empty() {
+        for b in w.blobs {
+            let bad = s.send_blob(b, gone)
+            if !bad.is_empty() { return (false, bad) }
+        }
+        let bad = s.send_text("${w.kind}/${w.key}", w.text, false)
+        return (bad.is_empty(), bad)
+    }
+    let (got, old) = s.read("${w.kind}/${w.key}")
+    let was = pointer(if got == Got.Hit { old } else { "" })
+    if was.len() > 2 && !w.stamp.is_empty() && was[2] == w.stamp && !gone.contains(was[0]) { return (false, "") }
+    let o = try { h.run(PACK, ["${h.dir}/${w.dir}", "${h.blobs}", "${h.owner}"])? } catch { ciforge.Error { what } => return (false, what) }
+    // the folder may be gone, or never have been made
+    if !ciforge.succeeded(o) { return (false, last_line(o.stderr)) }
+    let now = pointer(o.stdout)
+    if now.is_empty() { return (false, "cannot pack ${w.dir}") }
+    if was.len() > 0 && was[0] == now[0] && !gone.contains(was[0]) { return (false, "") }
+    let bad = s.send_blob(now[0], gone)
+    if !bad.is_empty() { return (false, bad) }
+    bad = s.send_text("${w.kind}/${w.key}", "${now[0]} ${now[1]} ${if w.stamp.is_empty() { "-" } else { w.stamp }}\n", true)
+    (bad.is_empty(), bad)
+}
+
+/// `gone` lists archives that were promised but missing, so they are sent again.
+pub fn Store.save(s: Store, h: Shelf, all: Vec<Save>, gone: Vec<str>) -> Saved needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let done = std.tasks.par_map_dynamic(all, 1) { w => s.save_one(h, w, gone) }
+    let r = Saved {}
+    for d in done {
+        let (stored, bad) = d
+        if stored { r.count += 1 }
+        if !bad.is_empty() && r.problem.is_empty() { r.problem = bad.clone() }
+    }
+    r
+}
+
+pub fn Store.trim(s: Store, l: ciforge.prune.Limits) needs { std.sys.Process } {
+    if s.folder.is_empty() { return }
+    let _ = script(s, TRIM, "", "", ["${s.folder}", "${l.days}", "${l.gib}"])
+}
+
+test "a folder as store" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let o = ciforge.run(["mktemp", "-d"], "")?
+        let t = o.stdout.trim().clone()
+        for d in ["cache/blobs", "cache/tmp", "shelf/a", "store"] { ciforge.mkdirs("$t/$d")? }
+        ciforge.write_atomic("$t/shelf/a/f", "x", std.bytes.of_str("hello"))?
+        let s = Store { folder: "$t/store", root: t.clone(), cache: "$t/cache", run_tag: "r" }
+        let h = Shelf { dir: "$t/shelf", blobs: "$t/cache/blobs" }
+        let w = Save { kind: "deps", key: "k", dir: "a", stamp: "1" }
+        assert s.save(h, [w], []).count == 1
+        // unchanged stamp: nothing to do
+        assert s.save(h, [Save { kind: "deps", key: "k", dir: "a", stamp: "1" }], []).count == 0
+        assert !s.restore(h, "deps", "k", "a")?
+        assert !s.restore(h, "deps", "other", "b")?
+        // another machine: empty cache, same store
+        let _ = ciforge.run(["rm", "-rf", "$t/cache/blobs"], "")?
+        ciforge.mkdirs("$t/cache/blobs")?
+        assert s.restore(h, "deps", "k", "b")?
+        assert (ciforge.read_opt("$t/shelf/b/f") ?? "") == "hello"
+        // a damaged archive is a miss
+        let _ = ciforge.run(["sh", "-c", "for f in \"$$1\"/store/v1/blobs/*; do rm -f \"$$f\"; echo bad > \"$$f\"; done; rm -rf \"$$1\"/cache/blobs/*", "x", "$t"], "")?
+        assert !s.restore(h, "deps", "k", "c")?
+        let _ = ciforge.run(["rm", "-rf", "$t"], "")?
+    }
+}
+
+test "commands as store" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let o = ciforge.run(["mktemp", "-d"], "")?
+        let t = o.stdout.trim().clone()
+        ciforge.mkdirs("$t/tmp")?
+        let s = Store { get: "cp store-$$(basename $$CIFORGE_KEY) $$CIFORGE_FILE", put: "cp $$CIFORGE_FILE store-$$(basename $$CIFORGE_KEY)", root: t.clone(), cache: t.clone(), run_tag: "r" }
+        assert s.send_text("steps/abc", "text", false).is_empty()
+        let (got, text) = s.read("steps/abc")
+        assert got == Got.Hit && text == "text"
+        let (none, _) = s.read("steps/nope")
+        assert none == Got.Miss
+        let broken = Store { get: "no-such-tool-here", put: "echo no access; exit 4", root: t.clone(), cache: t.clone(), run_tag: "r" }
+        let (b, _) = broken.read("steps/abc")
+        assert b == Got.Broken
+        assert broken.send_text("steps/abc", "text", false) == "no access"
+        let _ = ciforge.run(["rm", "-rf", "$t"], "")?
+    }
+}

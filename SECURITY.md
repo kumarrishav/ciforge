@@ -12,11 +12,13 @@ namespaces, and can't see the cache. That keeps ordinary steps apart. It is not 
   credentials. They can't change it. Set `[worker] image` to an image to hide it.
 - Steps can reach the network, including the network of other steps in the same worker.
 - Maven steps, and Node.js installs, can write to download caches that later runs of the same project use.
-- `[image] run` and `builder = "buildkit"` run on your machine with your permissions.
+- With `[cache]`, whoever can write to the shared cache can change what you build. See
+  [Who can write to it](docs/caching.md#who-can-write-to-it).
+- `[image] run`, `[cache] get`, `[cache] put` and `builder = "buildkit"` run on your machine with your permissions.
 - ciforge is written in a pre-alpha language and hasn't been reviewed independently.
 
-Variables in `pass_env` reach the step without appearing in process lists. A step can still print them, and `-v` shows
-its output. Values written to `$CIFORGE_ENV` are stored in `~/.cache/ciforge`. Logs are kept in `~/.cache/ciforge/logs`,
+Variables in `pass_env` reach the step without appearing in process lists. A step can still print them, and
+ciforge shows its output, including in your CI's log. `-q` hides the output of steps that pass. Values written to `$CIFORGE_ENV` are stored in `~/.cache/ciforge`. Logs are kept in `~/.cache/ciforge/logs`,
 readable only by your user.
 
 ## Reporting a problem

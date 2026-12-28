@@ -49,4 +49,4 @@ jobs:
       - run: blood pkg fetch
       - run: blood test
       - run: blood build ciforge.main -o ./ciforge
-      - run: tests/e2e.sh native
+      - run: tests/e2e.sh native cachenative partsnative
