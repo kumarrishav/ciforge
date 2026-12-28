@@ -1,0 +1,38 @@
+# Contributing
+
+Bug reports and pull requests are welcome. For a large change, please open an issue first.
+
+## Build and test
+
+Install Blood 0.0.25 and Docker as described in the [README](README.md#install), then:
+
+```sh
+blood check                              # types and ownership
+blood test                               # unit tests
+blood build ciforge.main -o ./ciforge
+tests/e2e.sh                             # real pipelines in Docker; needs npm for the pnpm group
+tests/e2e.sh steps                       # one group: steps, image, pnpm, push or maven
+tests/bench.sh                           # compare with npm ci plus docker build
+```
+
+`blood guide` explains the language.
+
+## Code layout
+
+| File | Role |
+|---|---|
+| `main.blood` | Command line, cache lookup, output |
+| `config.blood` | `ciforge.toml` |
+| `project.blood` | Reads `package.json`, `pom.xml` and source files |
+| `plan.blood` | Steps, order and cache keys. Runs nothing |
+| `engine.blood` | Schedules and runs steps |
+| `worker.blood` | The worker container and the sandbox script |
+| `image.blood` | Image layers, config and manifest |
+| `glob.blood`, `util.blood` | Patterns, hashing, processes |
+
+## Please keep
+
+- **No wrong cache hits.** Anything that can change a step's result belongs in its key.
+- **No config needed** for ordinary projects, and a way to override every default.
+- A test for each fix: a unit test for planning and parsing, `tests/e2e.sh` for anything that touches Docker.
+- Documentation that matches the behaviour.

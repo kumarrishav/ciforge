@@ -1,0 +1,245 @@
+namespace ciforge.config
+
+/// One `[step.NAME]` table. `.None` means "use the default".
+pub struct StepCfg {
+    pub name: str
+    pub run: Option<str> = Option.None
+    pub needs: Option<Vec<str>> = Option.None
+    pub inputs: Vec<str> = []
+    pub outputs: Option<Vec<str>> = Option.None
+    /// `KEY=VALUE`, in file order.
+    pub env: Vec<str> = []
+    pub pass_env: Vec<str> = []
+    pub timeout: u64 = 600
+    pub enabled: bool = true
+}
+
+pub struct ImageCfg {
+    pub enabled: bool = true
+    pub name: str = ""
+    /// Empty: chosen from the project type.
+    pub base: str = ""
+    /// `native`, `buildkit`, or `custom` (when `run` is set).
+    pub builder: str = "native"
+    pub run: str = ""
+    pub dockerfile: str = "Dockerfile"
+    pub include: Vec<str> = []
+    pub cmd: Vec<str> = []
+    pub env: Vec<str> = []
+    pub user: str = ""
+    pub needs: Option<Vec<str>> = Option.None
+}
+
+pub struct Config {
+    /// `node`, `maven`, or empty to look at the files.
+    pub kind: str = ""
+    /// Files no step sees or reruns for, unless its `inputs` name them.
+    pub ignore: Vec<str> = ["*.md", "LICENSE*", ".github/**", ".vscode/**", ".idea/**"]
+    pub goals: Vec<str> = ["verify"]
+    /// 0 = read it from pom.xml.
+    pub java: u64 = 0
+    /// Which runnable jar to ship, when there are several.
+    pub jar: str = ""
+    /// Empty: chosen from the project type.
+    pub worker_image: str = ""
+    /// 0 = decide from Docker's CPUs and memory.
+    pub jobs: u64 = 0
+    pub scripts: Vec<str> = ["lint", "test", "build"]
+    pub install: StepCfg
+    pub steps: Vec<StepCfg> = []
+    pub image: ImageCfg
+}
+
+priv fn bad(what: str) -> ciforge.Error { ciforge.Error { what: "ciforge.toml: $what" } }
+
+priv fn text(v: toml.Value, at: str) -> str fails { ciforge.Error } {
+    match v {
+        .Str { v: s } => s.clone(),
+        _ => fail bad("`$at` must be a string"),
+    }
+}
+
+priv fn boolean(v: toml.Value, at: str) -> bool fails { ciforge.Error } {
+    match v {
+        .Bool { v: b } => b,
+        _ => fail bad("`$at` must be true or false"),
+    }
+}
+
+priv fn count(v: toml.Value, at: str) -> u64 fails { ciforge.Error } {
+    match v {
+        .Int { v: n } if n > 0 => n.to_u64(),
+        _ => fail bad("`$at` must be a whole number above 0"),
+    }
+}
+
+priv fn texts(v: toml.Value, at: str) -> Vec<str> fails { ciforge.Error } {
+    let out: Vec<str> = []
+    match v {
+        .Array { items } => { for i in items { out.push(text(i, at)?) } }
+        _ => fail bad("`$at` must be a list of strings"),
+    }
+    out
+}
+
+priv fn entries(v: toml.Value, at: str) -> Vec<(str, toml.Value)> fails { ciforge.Error } {
+    let out: Vec<(str, toml.Value)> = []
+    match v {
+        .Table { entries: es } => { for e in es { out.push((e.key.clone(), e.value.clone())) } }
+        _ => fail bad("`$at` must be a table"),
+    }
+    out
+}
+
+priv fn env_table(v: toml.Value, at: str) -> Vec<str> fails { ciforge.Error } {
+    let out: Vec<str> = []
+    for e in entries(v, at)? {
+        let (k, val) = e
+        out.push("$k=${text(val, "$at.$k")?}")
+    }
+    out
+}
+
+/// Step names become file names, env values and log labels.
+priv fn valid_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 40 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn step(name: str, v: toml.Value) -> StepCfg fails { ciforge.Error } {
+    let s = StepCfg { name: name.clone() }
+    let at = if name == "install" { "install" } else { "step.$name" }
+    for e in entries(v, at)? {
+        let (k, val) = e
+        let p = "$at.$k"
+        if k == "run" { s.run = .Some(text(val, p)?) }
+        else if k == "needs" && name != "install" { s.needs = .Some(texts(val, p)?) }
+        else if k == "inputs" { s.inputs = texts(val, p)? }
+        else if k == "outputs" && name != "install" { s.outputs = .Some(texts(val, p)?) }
+        else if k == "env" { s.env = env_table(val, p)? }
+        else if k == "pass_env" { s.pass_env = texts(val, p)? }
+        else if k == "timeout" { s.timeout = count(val, p)? }
+        else if k == "enabled" && name != "install" { s.enabled = boolean(val, p)? }
+        else { fail bad("unknown setting `$p`") }
+    }
+    s
+}
+
+priv fn image(v: toml.Value) -> ImageCfg fails { ciforge.Error } {
+    let c = ImageCfg {}
+    for e in entries(v, "image")? {
+        let (k, val) = e
+        let p = "image.$k"
+        if k == "enabled" { c.enabled = boolean(val, p)? }
+        else if k == "name" { c.name = text(val, p)? }
+        else if k == "base" { c.base = text(val, p)? }
+        else if k == "builder" { c.builder = text(val, p)? }
+        else if k == "run" { c.run = text(val, p)? }
+        else if k == "dockerfile" { c.dockerfile = text(val, p)? }
+        else if k == "include" { c.include = texts(val, p)? }
+        else if k == "cmd" { c.cmd = texts(val, p)? }
+        else if k == "env" { c.env = env_table(val, p)? }
+        else if k == "user" { c.user = text(val, p)? }
+        else if k == "needs" { c.needs = .Some(texts(val, p)?) }
+        else { fail bad("unknown setting `$p`") }
+    }
+    if !c.run.is_empty() { c.builder = "custom" }
+    if c.builder != "native" && c.builder != "buildkit" && c.builder != "custom" {
+        fail bad("`image.builder` must be \"native\" or \"buildkit\"; for another tool set `image.run`")
+    }
+    if c.builder == "custom" && c.run.is_empty() { fail bad("`image.run` is empty") }
+    c
+}
+
+/// Fills in the images that depend on what kind of project this is.
+pub fn Config.settle(mut c: Config, pm: str, java: u64) {
+    if pm == "maven" {
+        if c.worker_image.is_empty() { c.worker_image = "maven:3.9-eclipse-temurin-$java" }
+        if c.image.base.is_empty() { c.image.base = "eclipse-temurin:$java-jre" }
+        if c.image.user.is_empty() { c.image.user = "1000:1000" }
+    } else {
+        if c.worker_image.is_empty() { c.worker_image = "node:22-slim" }
+        if c.image.base.is_empty() { c.image.base = "node:22-slim" }
+        if c.image.user.is_empty() && c.image.base.starts_with("node:") { c.image.user = "node" }
+        // first, so the project's own NODE_ENV wins
+        let env: Vec<str> = ["NODE_ENV=production"]
+        for e in c.image.env { env.push(e.clone()) }
+        c.image.env = env
+    }
+}
+
+pub fn parse(src: str) -> Config fails { ciforge.Error } {
+    let doc = try { toml.parse(src)? } catch {
+        toml.Error { line, msg, .. } => fail bad("line $line: $msg")
+    }
+    let c = Config { install: StepCfg { name: "install" }, image: ImageCfg {} }
+    for e in entries(doc, "file")? {
+        let (k, val) = e
+        if k == "worker" {
+            for w in entries(val, "worker")? {
+                let (wk, wv) = w
+                if wk == "image" { c.worker_image = text(wv, "worker.image")? }
+                else if wk == "jobs" { c.jobs = count(wv, "worker.jobs")? }
+                else { fail bad("unknown setting `worker.$wk`") }
+            }
+        } else if k == "node" {
+            for n in entries(val, "node")? {
+                let (nk, nv) = n
+                if nk == "scripts" { c.scripts = texts(nv, "node.scripts")? }
+                else { fail bad("unknown setting `node.$nk`") }
+            }
+        } else if k == "project" {
+            for n in entries(val, "project")? {
+                let (nk, nv) = n
+                if nk == "ignore" { c.ignore = texts(nv, "project.ignore")? }
+                else if nk == "type" {
+                    c.kind = text(nv, "project.type")?
+                    if c.kind != "node" && c.kind != "maven" { fail bad("`project.type` must be \"node\" or \"maven\"") }
+                }
+                else { fail bad("unknown setting `project.$nk`") }
+            }
+        } else if k == "maven" {
+            for n in entries(val, "maven")? {
+                let (nk, nv) = n
+                if nk == "goals" { c.goals = texts(nv, "maven.goals")? }
+                else if nk == "java" { c.java = count(nv, "maven.java")? }
+                else if nk == "jar" { c.jar = text(nv, "maven.jar")? }
+                else { fail bad("unknown setting `maven.$nk`") }
+            }
+        } else if k == "install" {
+            c.install = step("install", val)?
+        } else if k == "image" {
+            c.image = image(val)?
+        } else if k == "step" {
+            for s in entries(val, "step")? {
+                let (name, sv) = s
+                if !valid_name(name) { fail bad("step name `$name` may only use letters, digits, `-`, `_` and `:`") }
+                if name == "install" || name == "image" || name == "prod-deps" {
+                    fail bad("`$name` is built in; use the `[$name]` table instead of `[step.$name]`")
+                }
+                c.steps.push(step(name, sv)?)
+            }
+        } else {
+            fail bad("unknown table `$k`")
+        }
+    }
+    c
+}
+
+test "config overrides" {
+    let c = parse("[step.test]\nrun = \"npx vitest\"\nneeds = [\"build\"]\n[image]\nrun = \"make image\"\n[worker]\njobs = 3\n")?
+    assert c.jobs == 3
+    assert c.steps.len() == 1
+    assert (c.steps[0].run.clone() ?? "") == "npx vitest"
+    assert c.image.builder == "custom"
+}
+
+test "unknown settings are refused" {
+    let msg = try { let _ = parse("[step.test]\nrunn = \"x\"\n")?; "" } catch { ciforge.Error { what } => what }
+    assert msg.contains("step.test.runn")
+}

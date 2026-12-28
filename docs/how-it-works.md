@@ -1,0 +1,60 @@
+# How it works
+
+```
+project files + ciforge.toml
+        │
+      plan        steps, their order, and one cache key each
+        │
+   check cache    nothing to do? stop here, without starting a container
+        │
+     worker       one long-lived Linux container per project
+   ┌────┼────┐
+ lint test build  each in its own sandbox, in parallel
+   └────┼────┘
+      image       new layers only, then `docker load`
+```
+
+## Cache keys
+
+A step's key is a SHA-256 hash of its command, the paths, modes and contents of its input files, the dependency install it
+uses, its environment, the worker image's id, and the keys of the steps it needs. If a passing result with that key is
+stored, the step is skipped. Failures are never stored.
+
+Files come from `git ls-files`: tracked and new files, minus ignored ones. Outside Git, every file counts.
+
+Steps see only their declared inputs. That is what makes skipping safe: a step can't quietly depend on a file that isn't
+part of its key. The network is the exception, because it isn't blocked. A step that downloads something changeable can
+be stale, and so can a Maven SNAPSHOT dependency.
+
+## Scheduling
+
+Each step starts when everything it needs has passed and a job slot is free. The limit is one job per CPU, and at most one
+per GiB of Docker's memory. After a failure, running steps finish and nothing new starts.
+
+## Sandbox
+
+The worker container stays up between runs, so a step costs a process, not a container start. For each step, ciforge:
+
+1. mounts an overlay at `/app`: source files, files kept by needed steps, then `node_modules`
+2. gives it a private `/tmp` and its own process and mount namespaces
+3. hides the cache and other steps' files
+4. drops to user 1000 with no capabilities, and runs the command
+
+Everything a step writes lands in the overlay's upper layer. That is how parallel steps stay apart, and how ciforge knows
+what a step produced. See [SECURITY.md](../SECURITY.md) for what this does not protect against.
+
+## Images
+
+Kept files are packed with fixed order, times and owner, so the same files give the same layer. ciforge reads the base
+image's manifest once, adds its own layers and settings, and loads an archive holding only the new layers. Docker already
+has the rest.
+
+Dependencies get their own layer below your code, because they change least. For Spring Boot, the jar is unpacked into
+`lib/` and `classes/`, and started directly with the class path from the jar.
+
+Node.js images from the same input are identical. Maven usually writes the build time into plain jars, so those images can
+differ; set `project.build.outputTimestamp` in `pom.xml` to avoid that.
+
+## Not solved yet
+
+Compilers start cold on every run, which is most of the time after an edit. Keeping them warm is the next step.

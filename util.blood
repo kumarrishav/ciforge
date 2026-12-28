@@ -1,0 +1,109 @@
+namespace ciforge
+
+/// Any problem worth showing the user. `what` is a complete sentence fragment.
+pub struct Error { pub what: str }
+
+/// SHA-256 as lowercase hex.
+pub fn sha_hex(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+/// Collects labelled parts and hashes them. Each part is length-prefixed, so
+/// ("ab", "c") and ("a", "bc") never collide.
+pub struct Key { priv buf: std.bytes.Bytes }
+
+pub fn Key.new(kind: str) -> Key {
+    let k = Key { buf: std.bytes.Bytes.new() }
+    k.add("ciforge-v2")
+    k.add(kind)
+    k
+}
+
+pub fn Key.add(mut k: Key, part: str) {
+    k.buf.push_u64(part.len())
+    k.buf.push_str(":")
+    k.buf.push_str(part)
+}
+
+pub fn Key.add_all(mut k: Key, parts: Vec<str>) {
+    k.buf.push_u64(parts.len())
+    k.buf.push_str("#")
+    for p in parts { k.add(p) }
+}
+
+/// 40 hex digits: short enough for overlay mount options, long enough never to collide.
+pub fn Key.done(k: Key) -> str {
+    let h = sha_hex(k.buf.view_of())
+    h[0..40].clone()
+}
+
+pub fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn mkdirs(path: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { .. } => fail Error { what: "cannot create $path" }
+    }
+}
+
+/// Writes through a temporary name, so readers never see half a file.
+pub fn write_atomic(path: str, tmp_tag: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let tmp = "$path.$tmp_tag.tmp"
+    try {
+        std.sys.Fs.write(tmp, bytes)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error { what: "cannot write $path" }
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+pub fn show_ms(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    let tenths = (ms + 50) / 100
+    "${tenths / 10}.${tenths % 10}s"
+}
+
+pub fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+/// A command with both output streams captured (`std.sys.argv_command` alone drops stdout).
+pub fn command(argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd
+}
+
+/// Runs a program and returns its output whatever its exit status was.
+pub fn run(argv: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    let cmd = command(argv)
+    cmd.cwd = cwd.clone()
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail Error { what: "cannot start `${argv[0]}`; is it installed?" }
+    }
+}
+
+pub fn succeeded(o: std.sys.Output) -> bool {
+    match o.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+test "output is captured" {
+    provide { std.sys.SystemProcess } {
+        let o = run(["sh", "-c", "echo out; echo err >&2; exit 3"], "")?
+        assert o.stdout == "out\n"
+        assert o.stderr == "err\n"
+        assert !succeeded(o)
+    }
+}

@@ -1,0 +1,277 @@
+namespace ciforge
+
+priv const HELP: str = r#"ciforge: fast CI for Node.js and Maven projects, ending in a Docker image
+
+usage: ciforge [command] [options] [step...]
+
+  run      run every step, or only the named ones and what they need (default)
+  plan     print the exact commands, without running anything
+  stop     stop this project's worker container (caches stay)
+  clean    delete this project's worker, and all of ciforge's caches
+
+options:
+  -C DIR         project folder (default: .)
+  --push         push the image after building it
+  --tag TAG      image tag, instead of `latest`
+  --jobs N       steps to run at once (default: from Docker's CPUs and memory)
+  --no-cache     run every step even if nothing changed
+  -v             show output of steps that pass
+
+Steps come from package.json or pom.xml. Override them in ciforge.toml.
+"#
+
+priv struct Opts {
+    cmd: str = "run"
+    dir: str = "."
+    push: bool = false
+    tag: str = ""
+    jobs: u64 = 0
+    no_cache: bool = false
+    verbose: bool = false
+    steps: Vec<str> = []
+}
+
+priv fn parse_args(args: Vec<str>) -> Opts fails { Error } {
+    let o = Opts {}
+    let i: u64 = 0
+    let first = true
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "-C" || a == "--tag" || a == "--jobs" {
+            if i >= args.len() { fail Error { what: "$a needs a value" } }
+            let v = args[i].clone()
+            i += 1
+            if a == "-C" { o.dir = v }
+            else if a == "--tag" { o.tag = v }
+            else {
+                o.jobs = std.num.parse_u64(v) ?? 0
+                if o.jobs == 0 { fail Error { what: "--jobs needs a number above 0" } }
+            }
+        }
+        else if a == "--push" { o.push = true }
+        else if a == "--no-cache" { o.no_cache = true }
+        else if a == "-v" || a == "--verbose" { o.verbose = true }
+        else if a == "-h" || a == "--help" { o.cmd = "help" }
+        else if a == "--version" { o.cmd = "version" }
+        else if a.starts_with("-") { fail Error { what: "unknown option $a" } }
+        else if first && (a == "run" || a == "plan" || a == "stop" || a == "clean" || a == "help") { o.cmd = a; first = false }
+        else { o.steps.push(a); first = false }
+    }
+    o
+}
+
+priv struct ImageInfo { id: str = "", arch: str = "" }
+
+priv fn image_info(name: str) -> ImageInfo needs { std.sys.Process } fails { Error } {
+    let o = run(["docker", "image", "inspect", "--format", "{{.Id}} {{.Architecture}}", "$name"], "")?
+    if !succeeded(o) {
+        if !o.stderr.lower().contains("no such image") { fail Error { what: "Docker isn't answering:\n${o.stderr.trim()}" } }
+        return ImageInfo {}
+    }
+    let f = o.stdout.trim().split(" ")
+    if f.len() == 2 { ImageInfo { id: f[0].clone(), arch: f[1].clone() } } else { ImageInfo {} }
+}
+
+/// The local copy's identity, pulling it the first time.
+priv fn need_image(name: str) -> ImageInfo needs { std.sys.Process, std.sys.Stdio } fails { Error } {
+    let i = image_info(name)?
+    if !i.id.is_empty() { return i }
+    std.sys.Stdio.eprintln("pulling $name")
+    let o = run(["docker", "pull", "-q", "$name"], "")?
+    if !succeeded(o) { fail Error { what: "cannot pull $name:\n${o.stderr.trim()}" } }
+    image_info(name)?
+}
+
+/// Package names may hold characters Docker refuses (`@acme/api`).
+priv fn image_name(pkg: str) -> str {
+    let out = ""
+    let s = pkg.lower()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_byte(c) }
+        else if !out.is_empty() && !out.ends_with("-") && (c == '/' || c == '-' || c == '_' || c == '.') { out.push(if c == '/' { "/" } else { "-" }) }
+    }
+    if out.is_empty() { "app" } else { out }
+}
+
+priv fn image_tags(c: ciforge.config.Config, p: ciforge.project.Project, o: Opts) -> Vec<str> {
+    let name = if c.image.name.is_empty() { image_name(p.name) } else { c.image.name.clone() }
+    // a colon after the last slash is a tag; one before it is a registry port
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '/' { from = i } }
+    let colon = name.find_from(":", from) ?? name.len()
+    if !o.tag.is_empty() { return ["${name[0..colon].clone()}:${o.tag}"] }
+    if colon < name.len() { [name] } else { ["$name:latest"] }
+}
+
+priv fn cache_root() -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var("CIFORGE_CACHE") is .Some(d) { return d }
+    let home = std.sys.Env.var("HOME") ?? fail Error { what: "HOME is not set; set CIFORGE_CACHE to a folder" }
+    "$home/.cache/ciforge"
+}
+
+priv fn workers_of(root: str) -> Vec<str> needs { std.sys.Process } fails { Error } {
+    let o = run(["docker", "ps", "-a", "--filter", "label=ciforge.root=$root", "--format", "{{.Names}}"], "")?
+    let out: Vec<str> = []
+    for l in o.stdout.trim().split("\n") { if l.starts_with("ciforge-") { out.push(l.clone()) } }
+    out
+}
+
+priv fn stop(root: str, volumes: bool) needs { std.sys.Process, std.sys.Stdio } fails { Error } {
+    for w in workers_of(root)? {
+        let _ = run(["docker", "rm", "-f", "$w"], "")?
+        if volumes { let _ = run(["docker", "volume", "rm", "$w"], "")? }
+        std.sys.Stdio.write_out("removed worker $w\n") ?? ()
+    }
+}
+
+priv fn show_plan(plan: ciforge.plan.Plan, c: ciforge.config.Config, tags: Vec<str>, start: Vec<str>) needs { std.sys.Stdio } {
+    let out = "steps run in ${c.worker_image}; steps with nothing left to wait for run at the same time\n\n"
+    for s in plan.steps {
+        let after: Vec<str> = []
+        for n in s.needs { after.push(plan.steps[n].name.clone()) }
+        out.push("  ${pad(s.name, 12)} ${s.cmd}\n")
+        if !after.is_empty() { out.push("  ${pad("", 12)}   after ${std.text.join(after, ", ")}\n") }
+        if s.collect == "all" { out.push("  ${pad("", 12)}   keeps every file it writes\n") }
+        if s.collect == "jar" { out.push("  ${pad("", 12)}   keeps the runnable jar, split into dependencies and your classes\n") }
+        if s.collect == "list" { out.push("  ${pad("", 12)}   keeps ${std.text.join(s.outputs, ", ")}\n") }
+        if s.kind == ciforge.plan.Kind.Image {
+            out.push("  ${pad("", 12)}   image ${std.text.join(tags, ", ")}\n")
+            if c.image.builder == "native" {
+                out.push("  ${pad("", 12)}   starts with: ${std.text.join(start, " ")}\n  ${pad("", 12)}   ${s.files.len()} source file(s), plus what earlier steps kept\n")
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+}
+
+priv fn main_run(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let t0 = now_ms()
+    let root = ciforge.project.resolve(o.dir)?
+    let cache = cache_root()?
+    if o.cmd == "stop" { stop(root, false)?; return 0 }
+    if o.cmd == "clean" {
+        stop(root, true)?
+        // only folders ciforge made: CIFORGE_CACHE might point somewhere shared
+        for d in ["src", "blobs", "steps", "tmp", "bases", "worker"] {
+            let _ = try { std.sys.Fs.remove_tree("$cache/$d")? } catch { std.sys.IoError { .. } => () }
+        }
+        return 0
+    }
+    let c = ciforge.config.parse(read_opt("$root/ciforge.toml") ?? "")?
+    let p = ciforge.project.open(root, c)?
+    c.settle(p.pm, p.java)
+    let tags = image_tags(c, p, o)
+    let start = if c.image.cmd.is_empty() { ciforge.plan.start_cmd(p) } else { c.image.cmd.clone() }
+    if o.cmd == "plan" {
+        show_plan(ciforge.plan.make(p, c, ciforge.plan.Ids { worker: "", base: "" })?, c, tags, start)
+        return 0
+    }
+
+    // the only questions a fully cached run has to ask Docker, asked together
+    let names: Vec<str> = ["${c.worker_image}", "${c.image.base}", "${tags[0]}"]
+    let native = c.image.enabled && c.image.builder == "native"
+    let found = std.tasks.par_map(names) { n => try image_info(n) }
+    let infos: Vec<ImageInfo> = []
+    for i in 0..3u64 {
+        let info = match found[i] { .Ok(x) => x.clone(), .Err(e) => fail Error { what: e.what.clone() } }
+        if info.id.is_empty() && (i == 0 || (i == 1 && native)) { info = need_image(names[i])? }
+        infos.push(info)
+    }
+    let plan = ciforge.plan.make(p, c, ciforge.plan.Ids { worker: infos[0].id.clone(), base: if native { infos[1].id.clone() } else { "" } })?
+    let n = plan.steps.len()
+
+    // which steps were asked for, and what they need
+    let asked: Vec<bool> = Vec.filled<bool>(n, o.steps.is_empty())
+    for s in o.steps {
+        if plan.index(s) is .Some(i) { asked[i] = true } else { fail Error { what: "no step called `$s`; see `ciforge plan`" } }
+    }
+    let hits: Vec<Option<ciforge.engine.Entry>> = []
+    for s in plan.steps {
+        let e: Option<ciforge.engine.Entry> = if o.no_cache || s.kind == ciforge.plan.Kind.Install { .None } else { ciforge.engine.load_entry(cache, s.key) }
+        if s.kind == ciforge.plan.Kind.Image {
+            let same = false
+            if e is .Some(x) { same = x.ids.contains(infos[2].id) }
+            if !same { e = .None }
+        }
+        hits.push(e)
+    }
+    let wanted = asked.clone()
+    let misses = false
+    for back in 0..n {
+        let i = n - 1 - back
+        let runs = wanted[i] && hits[i].is_none()
+        // an install is only worth checking when something that uses it runs
+        if plan.steps[i].kind == ciforge.plan.Kind.Install && o.steps.is_empty() {
+            let used = false
+            for j in 0..n { if wanted[j] && hits[j].is_none() && plan.steps[j].needs.contains(i) { used = true } }
+            wanted[i] = used
+            runs = used
+        }
+        if runs {
+            misses = true
+            for d in plan.steps[i].needs { wanted[d] = true }
+        }
+    }
+    let worker = ciforge.worker.Worker { name: ciforge.worker.name_for(p.root, infos[0].id), jobs: 1 }
+    let owner = "0:0"
+    if misses {
+        for d in ["src", "blobs", "steps", "tmp", "bases"] { mkdirs("$cache/$d")? }
+        let ids = run(["id", "-u"], "")?
+        owner = "${ids.stdout.trim()}:0"
+        worker = ciforge.worker.ensure(worker.name, c.worker_image, p.root, cache, if o.jobs > 0 { o.jobs } else { c.jobs })?
+    }
+    let ctx = ciforge.engine.Context {
+        root: p.root.clone(), cache: cache.clone(), worker, owner, base_name: c.image.base.clone(), base_id: infos[1].id.clone(), arch: infos[1].arch.clone(),
+        tags: tags.clone(), settings: ciforge.image.Settings { cmd: start.clone(), env: c.image.env.clone(), user: c.image.user.clone() }, builder: c.image.builder.clone(),
+        run_tag: "r${std.sys.Process.pid()}-$t0", save: true,
+    }
+    let t1 = now_ms()
+    let r = ciforge.engine.run(ctx, p, plan, hits, wanted, o.verbose)
+    let t2 = now_ms()
+    if !r.ok {
+        std.sys.Stdio.write_out("\nfailed in ${show_ms(t2 - t0)}\n") ?? ()
+        return 1
+    }
+    let img = plan.index("image")
+    let built = false
+    if img is .Some(i) { built = wanted[i] }
+    if o.push && built {
+        for t in tags {
+            let done = run(["docker", "push", "-q", "$t"], "")?
+            if !succeeded(done) { fail Error { what: "cannot push $t:\n${done.stderr.trim()}" } }
+            std.sys.Stdio.write_out("  + ${pad("push", 12)} $t\n") ?? ()
+        }
+    }
+    let total = now_ms() - t0
+    std.sys.Stdio.write_out("\npassed in ${show_ms(total)}: ${r.ran} ran, ${r.cached} cached") ?? ()
+    if o.verbose { std.sys.Stdio.write_out(" (setup ${show_ms(t1 - t0)}, longest chain ${show_ms(r.critical_ms)}, jobs ${ctx.worker.jobs})") ?? () }
+    if built { std.sys.Stdio.write_out("\nimage ${std.text.join(tags, ", ")}") ?? () }
+    std.sys.Stdio.write_out("\n") ?? ()
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    provide { std.tasks.PoolTasks } {
+        try {
+            let o = parse_args(std.os.args())?
+            if o.cmd == "help" { std.sys.Stdio.write_out(HELP) ?? (); return 0 }
+            if o.cmd == "version" { std.sys.Stdio.write_out("ciforge 0.1.0\n") ?? (); return 0 }
+            main_run(o)?
+        } catch {
+            Error { what } => {
+                std.sys.Stdio.eprintln("ciforge: $what")
+                2
+            }
+        }
+    }
+}
+
+test "image names and tags" {
+    assert image_name("@acme/My_Api") == "acme/my-api"
+    let c = ciforge.config.parse("[image]\nname = \"localhost:5000/api\"\n")?
+    let p = ciforge.project.Project { root: "/", name: "x", pm: "npm", lockfile: "l" }
+    assert image_tags(c, p, Opts {})[0] == "localhost:5000/api:latest"
+    assert image_tags(c, p, Opts { tag: "v1" })[0] == "localhost:5000/api:v1"
+}

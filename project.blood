@@ -1,0 +1,269 @@
+/// What's in the user's folder: package.json or pom.xml, and the source files.
+namespace ciforge.project
+
+pub struct File {
+    pub path: str
+    pub exec: bool = false
+    /// Set for symbolic links.
+    pub link: str = ""
+    pub data: Vec<u8> = []
+    pub sha: str = ""
+    /// Matches `[project] ignore`.
+    pub ignored: bool = false
+}
+
+pub struct Project {
+    pub root: str
+    pub name: str
+    /// npm, pnpm or maven
+    pub pm: str
+    pub lockfile: str = ""
+    /// Maven: the Java version to build and run with.
+    pub java: u64 = 0
+    pub modules: bool = false
+    pub scripts: Vec<(str, str)> = []
+    pub has_deps: bool = false
+    pub has_prod_deps: bool = false
+    pub main: str = ""
+    /// Everything in package.json that can change what an install produces.
+    pub install_facts: Vec<str> = []
+    pub files: Vec<File> = []
+}
+
+pub fn Project.script(p: Project, name: str) -> Option<str> {
+    for s in p.scripts {
+        let (k, v) = s
+        if k == name { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn split_nul(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            if i > from { out.push(s[from..i].clone()) }
+            from = i + 1
+        }
+    }
+    out
+}
+
+priv fn skip_dir(name: str) -> bool { name == "node_modules" || name == ".git" }
+
+priv fn walk(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { ciforge.Error } {
+    let dir = if rel.is_empty() { root.clone() } else { "$root/$rel" }
+    let es = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail ciforge.Error { what: "cannot read $dir" } }
+    for e in es {
+        let p = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind == std.sys.FileKind.Dir {
+            if !skip_dir(e.name) { walk(root, p, mut out)? }
+        } else {
+            out.push(p)
+        }
+    }
+}
+
+/// Git's view (tracked plus new, minus ignored) when there is one, else every file.
+priv fn list_files(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { ciforge.Error } {
+    let out: Vec<str> = []
+    let g = try { Option.Some(ciforge.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], root)?) } catch { ciforge.Error { .. } => Option<std.sys.Output>.None }
+    if g is .Some(o) {
+        if ciforge.succeeded(o) {
+            for p in split_nul(o.stdout) {
+                let hidden = p.starts_with("node_modules/") || p.contains("/node_modules/")
+                if !hidden { out.push(p.clone()) }
+            }
+            out.sort()
+            return out
+        }
+    }
+    walk(root, "", mut out)?
+    out.sort()
+    out
+}
+
+priv fn load(root: str, path: str) -> Option<File> needs { std.sys.Fs } {
+    let full = "$root/$path"
+    try {
+        let st = std.sys.Fs.stat(full)?
+        if st.kind == std.sys.FileKind.Symlink {
+            let target = std.sys.Fs.read_link(full)?
+            return .Some(File { path: path.clone(), sha: ciforge.sha_hex("link:$target"), link: target })
+        }
+        // a submodule, a socket, or a file deleted but not yet committed
+        if st.kind != std.sys.FileKind.File { return .None }
+        let data = std.sys.Fs.read(full)?
+        let sha = ciforge.sha_hex(data)
+        Option.Some(File { path: path.clone(), exec: (st.mode.to_u64() / 64) % 2 == 1, data, sha })
+    } catch { std.sys.IoError { .. } => Option<File>.None }
+}
+
+priv fn read_package(text: str, mut p: Project) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    p.name = c.str_or("name", "app")?
+    p.main = c.str_or("main", "")?
+    for f in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides", "resolutions", "pnpm", "engines", "packageManager", "workspaces"] {
+        if c.opt_field(f)? is .Some(v) {
+            let raw = std.text.from_utf8_slice(v.raw()?) ?? ""
+            p.install_facts.push("$f=$raw")
+            let some = raw.contains(":")
+            if some && (f == "dependencies" || f == "optionalDependencies") { p.has_prod_deps = true }
+            if some && f.ends_with("ependencies") { p.has_deps = true }
+        }
+    }
+    if c.opt_field("scripts")? is .Some(s) {
+        let sc = s
+        while sc.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+            let v = f.value.as_str()?
+            if k == "preinstall" || k == "install" || k == "postinstall" || k == "prepare" || k == "preprepare" || k == "postprepare" {
+                p.install_facts.push("script:$k=$v")
+            }
+            p.scripts.push((k, v))
+        }
+    }
+}
+
+/// Text between `<tag>` and `</tag>`, first match.
+priv fn tag(xml: str, name: str) -> Option<str> {
+    let a = (xml.find("<$name>") ?? return .None) + name.len() + 2
+    let b = xml.find_from("</$name>", a) ?? return .None
+    .Some(xml[a..b].trim())
+}
+
+priv fn cut(xml: str, open: str, close: str) -> str {
+    let out = xml.clone()
+    while true {
+        let a = out.find(open) ?? break
+        let b = out.find_from(close, a) ?? break
+        out = "${out[0..a].clone()}${out[b + close.len()..].clone()}"
+    }
+    out
+}
+
+/// "17", "1.8" and "17.0.2" are versions; "$${jdk}" is not.
+priv fn java_number(s: str) -> u64 {
+    let t = if s.starts_with("1.") { s[2..].clone() } else { s.clone() }
+    let end = t.find(".") ?? t.len()
+    std.num.parse_u64(t[0..end].clone()) ?? 0
+}
+
+/// Java versions with ready-made Maven and runtime images.
+priv fn java_image(wanted: u64) -> u64 {
+    for v in [8u64, 11, 17, 21, 25] { if wanted <= v { return v } }
+    wanted
+}
+
+pub fn read_pom(text: str, mut p: Project) {
+    let xml = cut(text, "<!--", "-->")
+    let own = cut(cut(cut(xml, "<parent>", "</parent>"), "<dependencies>", "</dependencies>"), "<build>", "</build>")
+    p.name = tag(own, "artifactId") ?? "app"
+    p.modules = xml.contains("<module>")
+    let found: u64 = 0
+    for t in ["maven.compiler.release", "java.version", "maven.compiler.target", "maven.compiler.source", "release"] {
+        if found == 0 { found = java_number(tag(xml, t) ?? "") }
+    }
+    p.java = if found == 0 { 21 } else { java_image(found) }
+}
+
+pub fn resolve(dir: str) -> str needs { std.sys.Fs } fails { ciforge.Error } {
+    try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => fail ciforge.Error { what: "no such folder: $dir" } }
+}
+
+priv fn open_node(root: str) -> Project needs { std.sys.Fs } fails { ciforge.Error } {
+    let .Some(pj) = ciforge.read_opt("$root/package.json") else { fail ciforge.Error { what: "no package.json in $root" } }
+    let (pm, lockfile) = if ciforge.exists("$root/pnpm-lock.yaml") { ("pnpm", "pnpm-lock.yaml") }
+        else if ciforge.exists("$root/package-lock.json") { ("npm", "package-lock.json") }
+        else if ciforge.exists("$root/npm-shrinkwrap.json") { ("npm", "npm-shrinkwrap.json") }
+        else { fail ciforge.Error { what: "no package-lock.json or pnpm-lock.yaml in $root. Commit a lockfile so every build installs the same versions" } }
+    let p = Project { root: root.clone(), name: "app", pm, lockfile }
+    try { read_package(pj, mut p)? } catch { std.json.Bad { .. } => fail ciforge.Error { what: "package.json is not valid JSON" } }
+    let ws = false
+    for f in p.install_facts { if f.starts_with("workspaces=") { ws = true } }
+    if ciforge.read_opt("$root/pnpm-workspace.yaml") is .Some(y) { if y.contains("packages:") { ws = true } }
+    if ws { fail ciforge.Error { what: "npm and pnpm workspaces (monorepos) are not supported yet" } }
+    p
+}
+
+pub fn open(root: str, c: ciforge.config.Config) -> Project needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { ciforge.Error } {
+    let pom = ciforge.exists("$root/pom.xml")
+    let node = ciforge.exists("$root/package.json")
+    if c.kind.is_empty() && pom && node {
+        fail ciforge.Error { what: "found both pom.xml and package.json. Say which one to build in ciforge.toml: [project] type = \"maven\" or \"node\"" }
+    }
+    if !pom && !node { fail ciforge.Error { what: "no package.json or pom.xml in $root" } }
+    let p = if c.kind == "maven" || (c.kind.is_empty() && pom) {
+        let .Some(text) = ciforge.read_opt("$root/pom.xml") else { fail ciforge.Error { what: "no pom.xml in $root" } }
+        let m = Project { root: root.clone(), name: "app", pm: "maven" }
+        read_pom(text, mut m)
+        if c.java > 0 { m.java = c.java }
+        m
+    } else { open_node(root)? }
+    let paths = list_files(root)?
+    let loaded = std.tasks.par_map_dynamic(paths, 16) { x => load(root, x) }
+    for f in move loaded {
+        if f is .Some(file) {
+            if file.path != "ciforge.toml" {
+                let own = file.clone()
+                own.ignored = ciforge.glob.any(c.ignore, own.path)
+                p.files.push(own)
+            }
+        }
+    }
+    p
+}
+
+test "pom.xml facts" {
+    let p = Project { root: "/", name: "", pm: "maven" }
+    read_pom("<project><!-- <artifactId>no</artifactId> --><parent><artifactId>boot</artifactId></parent><artifactId>shop</artifactId><properties><java.version>17</java.version></properties></project>", mut p)
+    assert p.name == "shop"
+    assert p.java == 17
+    assert !p.modules
+    read_pom("<project><artifactId>old</artifactId><maven.compiler.source>1.8</maven.compiler.source><modules><module>a</module></modules></project>", mut p)
+    assert p.java == 8
+    assert p.modules
+    read_pom("<project><artifactId>x</artifactId><java.version>$${jdk}</java.version></project>", mut p)
+    assert p.java == 21
+}
+
+/// Identifies a set of files by path, mode and content.
+pub fn tree_hash(files: Vec<File>, pick: Vec<u64>) -> str {
+    let k = ciforge.Key.new("tree")
+    for i in pick {
+        let f = files[i]
+        k.add(f.path)
+        k.add(if !f.link.is_empty() { "l" } else if f.exec { "x" } else { "-" })
+        k.add(f.sha)
+    }
+    k.done()
+}
+
+/// An uncompressed tar with everything under `app/`, identical for identical input.
+pub fn tree_tar(files: Vec<File>, pick: Vec<u64>) -> Vec<u8> fails { ciforge.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    let dirs: Set<str> = Set.new<str>()
+    try {
+        w.write_entry(tar.Header.dir("app/"), "", mut out)?
+        for i in pick {
+            let f = files[i]
+            for at in 0..f.path.len() {
+                if f.path.byte(at) == '/' {
+                    let d = f.path[0..at + 1].clone()
+                    if dirs.insert(d.clone()) { w.write_entry(tar.Header.dir("app/$d"), "", mut out)? }
+                }
+            }
+            if !f.link.is_empty() {
+                w.write_entry(tar.Header.symlink("app/${f.path}", f.link), "", mut out)?
+            } else {
+                let h = tar.Header.file("app/${f.path}", f.data.len())
+                if f.exec { h.mode = 493 }
+                w.write_entry(h, f.data, mut out)?
+            }
+        }
+        tar.Writer.finish(move w, mut out)?
+    } catch { _ => fail ciforge.Error { what: "cannot pack the source files (is a file name unusually long or odd?)" } }
+    out
+}

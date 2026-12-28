@@ -1,0 +1,227 @@
+/// Writes a Docker image without `docker build`: base image metadata plus our own layers.
+/// Docker already holds the base layers, so the archive we load contains only new ones.
+namespace ciforge.image
+
+/// A gzip-compressed layer. `raw` is the digest before compression.
+@derive(std.Json)
+pub struct Layer {
+    pub raw: str = ""
+    pub gz: str = ""
+    pub size: u64 = 0
+    /// Third-party code: goes below everything else, because it changes least.
+    pub deps: bool = false
+}
+
+pub struct Base { pub manifest: str, pub config: str }
+
+priv fn json_bad(what: str) -> ciforge.Error { ciforge.Error { what: "unexpected Docker data: $what" } }
+
+priv fn quote(s: str) -> str { std.json.encode<str>(s) }
+
+priv fn quote_list(xs: Vec<str>) -> str {
+    let out = "["
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        out.push(quote(xs[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_slice(c.raw()?) ?? "" }
+
+/// Digest of the manifest for `arch` in an OCI index; "" when there is none.
+priv fn choose(index: str, arch: str) -> (str, str) fails { std.json.Bad } {
+    let list = std.json.Cursor.new(index).field("manifests")?
+    let only = ("", "")
+    let n: u64 = 0
+    while list.next_elem()? is .Some(m) {
+        let d = m.field("digest")?.as_str()?
+        let kind = m.str_or("mediaType", "")?
+        if m.opt_field("platform")? is .Some(p) {
+            if p.str_or("architecture", "")? == arch && p.str_or("os", "")? == "linux" { return (d, kind) }
+        } else {
+            only = (d, kind)
+        }
+        n += 1
+    }
+    if n == 1 { only } else { ("", "") }
+}
+
+priv fn blob(tmp: str, d: str) -> str needs { std.sys.Fs } fails { ciforge.Error } {
+    if d.len() < 8 { fail json_bad("missing digest") }
+    ciforge.read_opt("$tmp/blobs/sha256/${d[7..].clone()}") ?? fail json_bad("missing blob $d")
+}
+
+/// Reads the base image's manifest and config, once per base image id.
+pub fn base(name: str, id: str, arch: str, cache: str) -> Base needs { std.sys.Fs, std.sys.Process } fails { ciforge.Error } {
+    let short = ciforge.sha_hex(id)
+    let dir = "$cache/bases/$short"
+    if ciforge.read_opt("$dir/manifest.json") is .Some(m) {
+        if ciforge.read_opt("$dir/config.json") is .Some(c) { return Base { manifest: m, config: c } }
+    }
+    let tmp = "$cache/tmp/base-$short"
+    ciforge.mkdirs(tmp)?
+    ciforge.mkdirs(dir)?
+    let saved = ciforge.run(["docker", "save", "-o", "$tmp/base.tar", "$name"], "")?
+    if !ciforge.succeeded(saved) { fail ciforge.Error { what: "cannot read base image $name:\n${saved.stderr.trim()}" } }
+    let un = ciforge.run(["tar", "-xf", "$tmp/base.tar", "-C", "$tmp"], "")?
+    if !ciforge.succeeded(un) { fail ciforge.Error { what: "cannot unpack base image $name" } }
+    let index = ciforge.read_opt("$tmp/index.json") ?? fail json_bad("no index.json; Docker 25 or newer is needed")
+    try {
+        let (d, kind) = choose(index, arch)?
+        if kind.contains("index") || kind.contains("manifest.list") {
+            let (d2, _) = choose(blob(tmp, d)?, arch)?
+            d = d2
+        }
+        if d.is_empty() { fail ciforge.Error { what: "base image $name has no linux/$arch version" } }
+        let m = blob(tmp, d)?
+        let cfg = blob(tmp, std.json.Cursor.new(m).field("config")?.field("digest")?.as_str()?)?
+        ciforge.write_atomic("$dir/config.json", "b", std.bytes.of_str(cfg))?
+        ciforge.write_atomic("$dir/manifest.json", "b", std.bytes.of_str(m))?
+        let _ = try { std.sys.Fs.remove_tree(tmp)? } catch { std.sys.IoError { .. } => () }
+        Base { manifest: m, config: cfg }
+    } catch {
+        std.json.Bad { .. } => fail json_bad("bad JSON in $name"),
+        ciforge.Error { what } => fail ciforge.Error { what },
+    }
+}
+
+pub struct Settings { pub cmd: Vec<str>, pub env: Vec<str>, pub user: str }
+
+/// The base config with our start command, env, user and layer digests put in.
+pub fn new_config(base: str, s: Settings, layers: Vec<Layer>) -> str fails { std.json.Bad } {
+    let top = std.json.Cursor.new(base)
+    let out = "{"
+    let it = top
+    while it.next_field()? is .Some(f) {
+        let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+        // history would have to describe every layer; `created` would make builds differ
+        if k == "history" || k == "config" || k == "rootfs" || k == "container_config" || k == "container" { continue }
+        out.push("${quote(k)}:${raw_text(f.value)?},")
+    }
+    out.push("\"config\":{")
+    let env: Vec<str> = []
+    if top.opt_field("config")? is .Some(c) {
+        let ci = c
+        while ci.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_slice(f.key_raw) ?? ""
+            if k == "Env" {
+                if f.value.kind()? == std.json.Kind.Array {
+                    let es = f.value
+                    while es.next_elem()? is .Some(e) { env.push(e.as_str()?) }
+                }
+                continue
+            }
+            if k == "Cmd" || k == "WorkingDir" || (k == "User" && !s.user.is_empty()) { continue }
+            out.push("${quote(k)}:${raw_text(f.value)?},")
+        }
+    }
+    for e in s.env {
+        let name = e[0..(e.find("=") ?? e.len())].clone()
+        env.retain { x => !x.starts_with("$name=") }
+        env.push(e.clone())
+    }
+    if !s.user.is_empty() { out.push("\"User\":${quote(s.user)},") }
+    out.push("\"Env\":${quote_list(env)},\"Cmd\":${quote_list(s.cmd)},\"WorkingDir\":\"/app\"},")
+    out.push("\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[")
+    let ids = top.field("rootfs")?.field("diff_ids")?
+    let first = true
+    while ids.next_elem()? is .Some(d) {
+        if !first { out.push(",") }
+        first = false
+        out.push(raw_text(d)?)
+    }
+    for l in layers {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"sha256:${l.raw}\"")
+    }
+    out.push("]}}")
+    out
+}
+
+/// Docker's full spelling: `api:1` is `docker.io/library/api:1`.
+pub fn full_name(tag: str) -> str {
+    let slash = tag.find("/") ?? return "docker.io/library/$tag"
+    let host = tag[0..slash].clone()
+    if host.contains(".") || host.contains(":") || host == "localhost" { tag.clone() } else { "docker.io/$tag" }
+}
+
+priv fn put(mut w: tar.Writer, mut out: Vec<u8>, name: str, data: [u8]) fails { tar.Error } {
+    w.write_entry(tar.Header.file(name, data.len()), data, mut out)?
+}
+
+pub struct Built { pub archive: Vec<u8>, pub manifest_id: str, pub config_id: str }
+
+/// The archive for `docker load`, holding only `layers`, the config and the manifest.
+/// `blobs` are the compressed layers, in the same order.
+pub fn assemble(b: Base, s: Settings, layers: Vec<Layer>, blobs: Vec<Vec<u8>>, tags: Vec<str>) -> Built fails { ciforge.Error } {
+    let (config, manifest, paths) = try {
+        let config = new_config(b.config, s, layers)?
+        let m = std.json.Cursor.new(b.manifest)
+        let docker_style = m.str_or("mediaType", "")?.contains("docker")
+        let layer_type = if docker_style { "application/vnd.docker.image.rootfs.diff.tar.gzip" } else { "application/vnd.oci.image.layer.v1.tar+gzip" }
+        let config_type = m.field("config")?.str_or("mediaType", "application/vnd.oci.image.config.v1+json")?
+        let media = if docker_style { "application/vnd.docker.distribution.manifest.v2+json" } else { "application/vnd.oci.image.manifest.v1+json" }
+        let ls = ""
+        let paths: Vec<str> = []
+        let it = m.field("layers")?
+        while it.next_elem()? is .Some(l) {
+            if !ls.is_empty() { ls.push(",") }
+            ls.push(raw_text(l)?)
+            paths.push("blobs/sha256/${l.field("digest")?.as_str()?[7..].clone()}")
+        }
+        for l in layers {
+            if !ls.is_empty() { ls.push(",") }
+            ls.push("{\"mediaType\":\"$layer_type\",\"digest\":\"sha256:${l.gz}\",\"size\":${l.size}}")
+            paths.push("blobs/sha256/${l.gz}")
+        }
+        let manifest = "{\"schemaVersion\":2,\"mediaType\":\"$media\",\"config\":{\"mediaType\":\"$config_type\",\"digest\":\"sha256:${ciforge.sha_hex(config)}\",\"size\":${config.len()}},\"layers\":[$ls]}"
+        (config, manifest, paths)
+    } catch { std.json.Bad { .. } => fail json_bad("cannot read the base image's metadata") }
+    let cid = ciforge.sha_hex(config)
+    let mid = ciforge.sha_hex(manifest)
+    let media = if manifest.contains("docker.distribution.manifest") { "application/vnd.docker.distribution.manifest.v2+json" } else { "application/vnd.oci.image.manifest.v1+json" }
+    let entries = ""
+    for t in tags {
+        if !entries.is_empty() { entries.push(",") }
+        let colon = t.len()
+        for i in 0..t.len() { if t.byte(i) == ':' { colon = i } }
+        let r = t[std.num.min(colon + 1, t.len())..].clone()
+        entries.push("{\"mediaType\":\"$media\",\"digest\":\"sha256:$mid\",\"size\":${manifest.len()},\"annotations\":{\"io.containerd.image.name\":${quote(full_name(t))},\"org.opencontainers.image.ref.name\":${quote(r)}}}")
+    }
+    let index = "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[$entries]}"
+    // read by Docker's classic image store, which has no OCI index support
+    let legacy = "[{\"Config\":\"blobs/sha256/$cid\",\"RepoTags\":${quote_list(tags)},\"Layers\":${quote_list(paths)}}]"
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    try {
+        put(mut w, mut out, "oci-layout", "{\"imageLayoutVersion\":\"1.0.0\"}")?
+        put(mut w, mut out, "index.json", index)?
+        put(mut w, mut out, "manifest.json", legacy)?
+        put(mut w, mut out, "blobs/sha256/$cid", config)?
+        put(mut w, mut out, "blobs/sha256/$mid", manifest)?
+        for i in 0..layers.len() { put(mut w, mut out, "blobs/sha256/${layers[i].gz}", blobs[i])? }
+        tar.Writer.finish(move w, mut out)?
+    } catch { _ => fail ciforge.Error { what: "cannot pack the image" } }
+    Built { archive: out, manifest_id: "sha256:$mid", config_id: "sha256:$cid" }
+}
+
+pub fn compress(raw: Vec<u8>) -> (Layer, Vec<u8>) {
+    let gz = std.compress.gzip.compress_level(raw, 1)
+    (Layer { raw: ciforge.sha_hex(raw), gz: ciforge.sha_hex(gz), size: gz.len() }, gz)
+}
+
+test "image names" {
+    assert full_name("api:1") == "docker.io/library/api:1"
+    assert full_name("acme/api:1") == "docker.io/acme/api:1"
+    assert full_name("ghcr.io/acme/api:1") == "ghcr.io/acme/api:1"
+    assert full_name("localhost:5000/api:1") == "localhost:5000/api:1"
+}
+
+test "config keeps the base and adds ours" {
+    let base = "{\"architecture\":\"arm64\",\"os\":\"linux\",\"history\":[],\"config\":{\"Env\":[\"PATH=/bin\",\"NODE_ENV=x\"],\"Cmd\":[\"node\"],\"Entrypoint\":[\"e\"]},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:aa\"]}}"
+    let out = new_config(base, Settings { cmd: ["node", "a.js"], env: ["NODE_ENV=production", "A=1"], user: "node" }, [Layer { raw: "bb", gz: "cc", size: 1 }])?
+    assert out == "{\"architecture\":\"arm64\",\"os\":\"linux\",\"config\":{\"Entrypoint\":[\"e\"],\"User\":\"node\",\"Env\":[\"PATH=/bin\",\"NODE_ENV=production\",\"A=1\"],\"Cmd\":[\"node\",\"a.js\"],\"WorkingDir\":\"/app\"},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:aa\",\"sha256:bb\"]}}"
+}

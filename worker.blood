@@ -1,0 +1,264 @@
+/// The long-lived Linux container where steps run, and the script that isolates each step.
+namespace ciforge.worker
+
+/// Runs inside the container as root, sets up one step, drops every privilege, runs it.
+///
+/// Each step sees `/app` as an overlay: its declared source files, then outputs of the steps
+/// it needs, then `node_modules`. Writes land in a private upper layer, so parallel steps
+/// can't disturb each other and "what did this step produce?" is just that layer.
+priv const STEP_SCRIPT: str = r#"
+set -eu
+run=$1 tree=$2 deps=$3 key=$4 collect=$5 limit=$6 nout=$7 owner=$8; shift 8
+die() { echo "ciforge: $*" >&2; exit 97; }
+umask 022
+R=/w/run/$run
+trap 'rm -rf "$R"' EXIT
+mkdir -p "$R/up" "$R/work" "$R/tmp" /w/src /w/out /w/deps /w/cache /w/gz
+# steps never see /w; 711 lets the unprivileged jar unpacker reach its own folder
+chmod 711 /w/run; chmod 700 /w/src /w/out /w/deps /w/gz
+
+if [ "$collect" = deps ] && [ -d "/w/deps/$key" ]; then echo "already installed"; exit 0; fi
+
+# unpack ARCHIVE DEST: publish by rename, so parallel steps never see half a tree
+unpack() {
+  [ -d "$2" ] && return 0
+  t=$(mktemp -d "$2.XXXXXX")
+  tar xf "$1" -C "$t" --strip-components=1 || die "cannot unpack $1"
+  chown -R 1000:1000 "$t"; chmod 755 "$t"
+  mv -T "$t" "$2" 2>/dev/null || rm -rf "$t"
+}
+unpack "/host/src/$tree.tar" "/w/src/$tree"
+lower=/w/src/$tree
+while [ "$nout" -gt 0 ]; do
+  unpack "/host/blobs/$1" "/w/out/$1"; lower=/w/out/$1:$lower; shift; nout=$((nout-1))
+done
+if [ -n "$deps" ]; then
+  [ -d "/w/deps/$deps" ] || die "dependencies are missing from the worker; run \`ciforge stop\` and try again"
+  lower=$lower:/w/deps/$deps
+fi
+case $collect in deps|prod) cache=rw;; *) cache=${CIFORGE_CACHE_MODE:-ro};; esac
+chown 1000:1000 "$R/up" "$R/tmp" /w/cache
+export R lower limit cache
+
+rc=0
+unshare --mount --pid --fork --kill-child --mount-proc bash -c '
+  set -eu
+  mkdir -p /app /cache
+  mount -t overlay overlay -o "lowerdir=$lower,upperdir=$R/up,workdir=$R/work" /app
+  mount --bind /w/cache /cache
+  [ "$cache" = rw ] || mount -o remount,bind,ro /cache
+  mount --bind "$R/tmp" /tmp
+  umount /host; umount -l /w
+  cd /app
+  l=$limit; unset R lower limit cache OLDPWD CIFORGE_CACHE_MODE
+  exec setpriv --reuid 1000 --regid 1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
+    timeout -k 5 "$l" sh -c "$CIFORGE_CMD"
+' || rc=$?
+[ $rc -ne 124 ] || echo "ciforge: stopped after ${limit}s (raise \`timeout\` to allow longer)" >&2
+[ $rc -eq 0 ] || exit $rc
+
+set -o pipefail
+cd "$R/up"
+B=/host/tmp/$run
+# pack DIR LIST KIND: store the listed files as one image layer.
+# Fixed order, time and owner: the same files always give the same layer.
+pack() {
+  [ -s "$2" ] || return 0
+  tar -C "$1" --null --no-recursion -T "$2" --mtime=@0 --owner=0 --group=0 --numeric-owner \
+    --transform='flags=rhS;s,^\./,app/,' -cf "$R/layer.tar"
+  raw=$(sha256sum < "$R/layer.tar"); raw=${raw%% *}
+  # the same files were compressed before (typical for dependencies): reuse that
+  if [ -f "/w/gz/$raw" ]; then read -r gz size < "/w/gz/$raw"; else gz=; fi
+  if [ -z "$gz" ] || [ ! -f "/host/blobs/$gz" ]; then
+    gzip -n -1 < "$R/layer.tar" > "$B.gz"
+    gz=$(sha256sum < "$B.gz"); gz=${gz%% *}; size=$(stat -c %s "$B.gz")
+    chown "$owner" "$B.gz"; mv "$B.gz" "/host/blobs/$gz"
+    echo "$gz $size" > "$R/gz"; mv "$R/gz" "/w/gz/$raw"
+  fi
+  echo "$raw $gz $size $3" >> "$B.meta"; chown "$owner" "$B.meta"
+}
+# unjar DIR [FILE]: opens $jar; the archive is build output, so open it without privileges
+unjar() {
+  mkdir -p "$1"; chown 1000:1000 "$1"
+  (cd "$1" && shift && setpriv --reuid 1000 --regid 1000 --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
+    jar -J-XX:TieredStopAtLevel=1 xf "$jar" "$@") || die "cannot open $jar"
+}
+# manifest FILE KEY: long lines are folded with a leading space
+manifest() { tr -d '\r' < "$1" | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n //g' | sed -n "s/^$2: *//p" | head -1; }
+
+# Finds the one runnable jar and lays it out so dependencies get a layer of their own.
+runnable_jar() {
+  if [ $# -gt 0 ]; then found=$(for g in "$@"; do compgen -G "./${g#./}" || true; done)
+  else found=$(find . -path '*/target/*.jar' ! -path '*/target/*/*' | LC_ALL=C sort); fi
+  found=$(grep -vE '(-sources|-javadoc|-tests|-plain)\.jar$|/original-[^/]*$' <<< "$found" || true)
+  only=META-INF/MANIFEST.MF; [ "$(wc -l <<< "$found")" -gt 1 ] || only=   # a single jar is opened just once
+  pick=; n=0; names=
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    jar=$PWD/${f#./}; rm -rf "$R/m"; unjar "$R/m" $only
+    [ -f "$R/m/META-INF/MANIFEST.MF" ] && [ -n "$(manifest "$R/m/META-INF/MANIFEST.MF" Main-Class)" ] || continue
+    pick=$f; n=$((n+1)); names="$names ${f#./}"
+  done <<< "$found"
+  [ $n -gt 0 ] || die "no runnable jar in target/ (none has a Main-Class). Add the Spring Boot or Shade plugin, or turn the image off with [image] enabled = false"
+  [ $n -eq 1 ] || die "several runnable jars:$names. Choose one with [maven] jar = \"path\""
+  jar=$PWD/${pick#./}; L=$R/app; mkdir -p "$L"
+  if [ -n "$only" ]; then rm -rf "$R/m"; unjar "$R/m"; fi
+  main=$(manifest "$R/m/META-INF/MANIFEST.MF" Start-Class)
+  if [ -n "$main" ]; then
+    x=$R/m
+    mkdir -p "$x/BOOT-INF/lib" "$x/BOOT-INF/classes"
+    mv "$x/BOOT-INF/lib" "$L/lib"; mv "$x/BOOT-INF/classes" "$L/classes"
+    cp -rn "$x/META-INF" "$L/classes/" 2>/dev/null || true
+    rm -f "$L/classes/META-INF/MANIFEST.MF"
+    cp=/app/classes
+    if [ -f "$x/BOOT-INF/classpath.idx" ]; then libs=$(tr -d '\r' < "$x/BOOT-INF/classpath.idx" | sed -n 's|^- "BOOT-INF/lib/\(.*\)"$|\1|p')
+    else libs=$(ls "$L/lib"); fi
+    while IFS= read -r l; do [ -z "$l" ] || cp=$cp:/app/lib/$l; done <<< "$libs"
+    printf '%s\n' -cp "$cp" "$main" > "$L/app.args"
+  else
+    cp "$jar" "$L/app.jar"
+    for l in $(manifest "$R/m/META-INF/MANIFEST.MF" Class-Path); do
+      case $l in /*|*..*|*:*) die "the jar's Class-Path entry $l can't be put in an image";; esac
+      from=$(dirname "$jar")/$l
+      [ -e "$from" ] || die "the jar needs $l, which isn't in target/. Copy dependencies there, or build a fat jar"
+      mkdir -p "$L/$(dirname "$l")"; cp -rL "$from" "$L/${l%/}"
+    done
+    printf '%s\n' -jar /app/app.jar > "$L/app.args"
+  fi
+  chmod -R a+rX "$L"; cd "$L"
+  find . -mindepth 1 \( -path ./classes -o -path ./app.jar -o -path ./app.args \) -prune -o -print0 | LC_ALL=C sort -z > "$R/deps.list"
+  find ./classes ./app.jar ./app.args -print0 2>/dev/null | LC_ALL=C sort -z > "$R/own.list" || true
+  pack "$L" "$R/deps.list" deps
+  pack "$L" "$R/own.list" own
+}
+
+kind=own
+case $collect in
+  none) exit 0;;
+  jar) runnable_jar "$@"; exit 0;;
+  deps)
+    mkdir -p "$R/deps" node_modules
+    mv node_modules "$R/deps/"
+    mv -T "$R/deps" "/w/deps/$key" 2>/dev/null || [ -d "/w/deps/$key" ]
+    exit 0;;
+  prod) kind=deps; mkdir -p node_modules; find ./node_modules ! -type c -print0;;
+  all)  find . -mindepth 1 -path ./node_modules -prune -o ! -type c -print0;;
+  list) for o in "$@"; do
+          o=${o#./}; o=${o%/}
+          [ -e "$o" ] || [ -L "$o" ] || die "step finished but did not write \`$o\`"
+          find "./$o" ! -type c -print0
+        done;;
+esac > "$R/found"
+LC_ALL=C sort -zu < "$R/found" > "$R/list"
+pack "$R/up" "$R/list" "$kind"
+"#
+
+pub struct Worker {
+    pub name: str
+    pub jobs: u64
+}
+
+pub struct Job {
+    pub run_id: str
+    pub tree: str
+    pub deps_key: str
+    pub key: str
+    /// none, deps, prod, all, list
+    pub collect: str
+    pub outputs: Vec<str>
+    /// Layer blobs from the steps this one needs.
+    pub uses: Vec<str>
+    pub cmd: str
+    pub env: Vec<str>
+    pub pass_env: Vec<str>
+    pub timeout: u64
+    /// Maven downloads as it goes, so its steps may write to the shared repository.
+    pub maven: bool = false
+}
+
+/// One container per project and worker image, so projects never share state.
+pub fn name_for(root: str, image_id: str) -> str {
+    let k = ciforge.Key.new("worker")
+    k.add(root)
+    k.add(image_id)
+    // bump when the `docker run` options change; the step script is sent along with each step
+    k.add("options-1")
+    let h = k.done()
+    "ciforge-${h[0..12].clone()}"
+}
+
+/// Starts the worker if it isn't running. The first start also asks how big Docker is.
+pub fn ensure(name: str, image: str, root: str, cache: str, jobs: u64) -> Worker needs { std.sys.Process, std.sys.Fs } fails { ciforge.Error } {
+    let info = "$cache/worker/$name"
+    let state = ciforge.run(["docker", "inspect", "--type", "container", "--format", "{{.State.Running}}", "$name"], "")?
+    let known = ciforge.read_opt(info)
+    if !ciforge.succeeded(state) || known.is_none() {
+        let _ = ciforge.run(["docker", "rm", "-f", "$name"], "")?
+        let r = ciforge.run([
+            "docker", "run", "-d", "--init", "--name", "$name", "--label", "ciforge.root=$root",
+            "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "--security-opt", "seccomp=unconfined",
+            "-v", "$name:/w", "-v", "$cache:/host", "$image", "sleep", "infinity",
+        ], "")?
+        if !ciforge.succeeded(r) { fail ciforge.Error { what: "cannot start the worker container:\n${r.stderr.trim()}" } }
+        let probe = ciforge.run(["docker", "exec", "$name", "bash", "-c",
+            "for t in unshare setpriv timeout tar gzip mount; do command -v $$t >/dev/null || { echo missing $$t; exit 1; }; done; corepack enable >/dev/null 2>&1; echo $$(nproc) $$(awk '/MemTotal/{print int($$2/1024)}' /proc/meminfo)"], "")?
+        if !ciforge.succeeded(probe) {
+            fail ciforge.Error { what: "worker image `$image` can't run steps (${probe.stdout.trim()}${probe.stderr.trim()}). Use a Debian or Ubuntu based image" }
+        }
+        ciforge.mkdirs("$cache/worker")?
+        ciforge.write_atomic(info, "w", std.bytes.of_str(probe.stdout.trim()))?
+        return Worker { name: name.clone(), jobs: pick_jobs(probe.stdout, jobs) }
+    }
+    if state.stdout.trim() != "true" {
+        let r = ciforge.run(["docker", "start", "$name"], "")?
+        if !ciforge.succeeded(r) { fail ciforge.Error { what: "cannot restart the worker container:\n${r.stderr.trim()}" } }
+    }
+    Worker { name: name.clone(), jobs: pick_jobs(known ?? "", jobs) }
+}
+
+/// One job per CPU, but at most one per GiB of memory: Node steps that swap are slower than
+/// Node steps that wait.
+pub fn pick_jobs(probe: str, asked: u64) -> u64 {
+    if asked > 0 { return asked }
+    let parts = probe.trim().split(" ")
+    if parts.len() != 2 { return 2 }
+    let cpus = std.num.parse_u64(parts[0]) ?? 2
+    let mib = std.num.parse_u64(parts[1]) ?? 2048
+    std.num.max(1u64, std.num.min(cpus, (mib + 512) / 1024))
+}
+
+/// Runs one step. stdout and stderr come back interleaved in `stdout`.
+pub fn exec(w: Worker, j: Job, owner: str) -> std.sys.Output needs { std.sys.Process } fails { ciforge.Error } {
+    let a: Vec<str> = ["docker", "exec", "-e", "CI=true", "-e", "HOME=/tmp", "-e", "npm_config_update_notifier=false",
+        "-e", "COREPACK_HOME=/cache/corepack", "-e", "COREPACK_ENABLE_DOWNLOAD_PROMPT=0", "-e", "npm_config_store_dir=/cache/pnpm"]
+    a.push("-e")
+    a.push(if j.collect == "deps" || j.collect == "prod" { "npm_config_cache=/cache/npm" } else { "npm_config_cache=/tmp/.npm" })
+    if j.maven {
+        // file locks let several mvn processes share one repository safely
+        for e in ["CIFORGE_CACHE_MODE=rw", "MAVEN_USER_HOME=/cache/m2-home",
+            "MAVEN_ARGS=-Dmaven.repo.local=/cache/m2 -Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-gav",
+            "MAVEN_OPTS=-Duser.home=/tmp -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xshare:auto"] { a.push("-e"); a.push(e.clone()) }
+    }
+    for e in j.env { a.push("-e"); a.push(e.clone()) }
+    // the name alone: docker reads the value from our environment, so it never shows in `ps`
+    for e in j.pass_env { a.push("-e"); a.push(e.clone()) }
+    a.push("-e")
+    a.push("CIFORGE_CMD=${j.cmd}")
+    for x in ["${w.name}", "bash", "-c", "$STEP_SCRIPT", "ciforge-step", "${j.run_id}", "${j.tree}", "${j.deps_key}", "${j.key}", "${j.collect}", "${j.timeout}", "${j.uses.len()}", "$owner"] {
+        a.push(x.clone())
+    }
+    for u in j.uses { a.push(u.clone()) }
+    for o in j.outputs { a.push(o.clone()) }
+    let cmd = ciforge.command(a)
+    cmd.stderr = std.sys.Stream.MergeStdout
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail ciforge.Error { what: "cannot start `docker exec`" }
+    }
+}
+
+test "jobs follow cpu and memory" {
+    assert pick_jobs("8 3919\n", 0) == 4
+    assert pick_jobs("2 16000", 0) == 2
+    assert pick_jobs("8 300", 0) == 1
+    assert pick_jobs("8 3919", 6) == 6
+}

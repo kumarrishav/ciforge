@@ -1,0 +1,82 @@
+namespace ciforge.glob
+
+/// `*` and `?` stay inside one path segment; `**` crosses segments and `**/` also
+/// matches nothing. A pattern naming a directory matches everything below it.
+pub fn matches(pattern: str, path: str) -> bool {
+    let p = if pattern.starts_with("./") { pattern[2..].clone() } else { pattern.clone() }
+    if p.ends_with("/") { p.push("**") }
+    if go(p, 0, path, 0) { return true }
+    p.push("/**")
+    go(p, 0, path, 0)
+}
+
+/// Later `!pattern` entries take files back out.
+pub fn any(patterns: Vec<str>, path: str) -> bool {
+    let hit = false
+    for p in patterns {
+        if p.starts_with("!") {
+            if hit && matches(p[1..].clone(), path) { hit = false }
+        } else if !hit && matches(p, path) {
+            hit = true
+        }
+    }
+    hit
+}
+
+priv fn go(p: str, pi: u64, s: str, si: u64) -> bool {
+    let i = pi
+    let j = si
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '*' {
+            if i + 1 < p.len() && p.byte(i + 1) == '*' {
+                let next = i + 2
+                if next < p.len() && p.byte(next) == '/' {
+                    next += 1
+                    // `**/x` matches at this position and after every later slash
+                    if go(p, next, s, j) { return true }
+                    let k = j
+                    while k < s.len() {
+                        if s.byte(k) == '/' && go(p, next, s, k + 1) { return true }
+                        k += 1
+                    }
+                    return false
+                }
+                let k = j
+                while k <= s.len() {
+                    if go(p, next, s, k) { return true }
+                    k += 1
+                }
+                return false
+            }
+            let k = j
+            while true {
+                if go(p, i + 1, s, k) { return true }
+                if k >= s.len() || s.byte(k) == '/' { return false }
+                k += 1
+            }
+        }
+        if j >= s.len() { return false }
+        if c == '?' {
+            if s.byte(j) == '/' { return false }
+        } else if c != s.byte(j) {
+            return false
+        }
+        i += 1
+        j += 1
+    }
+    j == s.len()
+}
+
+test "globs" {
+    assert matches("src/**", "src/a/b.js")
+    assert matches("src", "src/a/b.js")
+    assert matches("**/*.js", "a.js")
+    assert matches("**/*.js", "x/y/a.js")
+    assert matches("src/*.js", "src/a.js")
+    assert !matches("src/*.js", "src/x/a.js")
+    assert !matches("src", "srcs/a.js")
+    assert matches(".eslintrc*", ".eslintrc.json")
+    assert any(["src/**", "!src/gen/**"], "src/a.js")
+    assert !any(["src/**", "!src/gen/**"], "src/gen/a.js")
+}

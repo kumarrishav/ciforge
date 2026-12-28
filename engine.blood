@@ -1,0 +1,247 @@
+/// Runs a plan: skips what the cache already has, runs the rest as early as possible.
+namespace ciforge.engine
+
+/// What we remember about a step that passed.
+@derive(std.Json)
+pub struct Entry {
+    pub ms: u64 = 0
+    pub layers: Vec<ciforge.image.Layer> = []
+    /// Image steps: the ids Docker may report for the result.
+    pub ids: Vec<str> = []
+}
+
+pub struct Context {
+    pub root: str
+    pub cache: str
+    pub worker: ciforge.worker.Worker
+    pub owner: str
+    pub base_name: str
+    pub base_id: str
+    pub arch: str
+    pub tags: Vec<str>
+    pub settings: ciforge.image.Settings
+    pub builder: str
+    pub run_tag: str
+    pub save: bool
+}
+
+priv struct Work { at: u64, needs: Vec<Entry> }
+
+priv struct Done { at: u64, ok: bool, ms: u64, log: str, entry: Entry }
+
+pub struct Report {
+    pub ok: bool = true
+    pub ran: u64 = 0
+    pub cached: u64 = 0
+    /// Longest chain of steps that had to run one after another.
+    pub critical_ms: u64 = 0
+}
+
+pub fn load_entry(cache: str, key: str) -> Option<Entry> needs { std.sys.Fs } {
+    let text = ciforge.read_opt("$cache/steps/$key") ?? return .None
+    let e = try { std.json.decode<Entry>(text)? } catch { std.json.Bad { .. } => return .None }
+    for l in e.layers { if !ciforge.exists("$cache/blobs/${l.gz}") { return .None } }
+    .Some(e)
+}
+
+priv fn blob_layers(needs: Vec<Entry>) -> Vec<ciforge.image.Layer> {
+    let out: Vec<ciforge.image.Layer> = []
+    for e in needs { for l in e.layers { out.push(l.clone()) } }
+    out
+}
+
+priv fn ensure_tree(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step, tag: str) needs { std.sys.Fs } fails { ciforge.Error } {
+    let path = "${c.cache}/src/${s.tree}.tar"
+    if ciforge.exists(path) { return }
+    ciforge.write_atomic(path, tag, ciforge.project.tree_tar(p.files, s.files)?)?
+}
+
+priv fn run_script(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step, deps_key: str, w: Work) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ciforge.Error } {
+    let id = "${c.run_tag}-${w.at}"
+    ensure_tree(c, p, s, id)?
+    let uses: Vec<str> = []
+    for l in blob_layers(w.needs) { uses.push(l.gz.clone()) }
+    let standalone = s.collect == "deps" || s.collect == "prod"
+    let job = ciforge.worker.Job {
+        run_id: id.clone(), tree: s.tree.clone(), deps_key: if standalone { "" } else { deps_key.clone() }, key: s.key.clone(),
+        collect: s.collect.clone(), outputs: s.outputs.clone(), uses, cmd: s.cmd.clone(), env: s.env.clone(), pass_env: s.pass_env.clone(), timeout: s.timeout,
+        maven: p.pm == "maven",
+    }
+    let t = ciforge.now_ms()
+    let o = ciforge.worker.exec(c.worker, job, c.owner)?
+    let ms = ciforge.now_ms() - t
+    let layers: Vec<ciforge.image.Layer> = []
+    if ciforge.succeeded(o) {
+        if ciforge.read_opt("${c.cache}/tmp/$id.meta") is .Some(m) {
+            for l in m.trim().split("\n") {
+                let f = l.split(" ")
+                if f.len() == 4 { layers.push(ciforge.image.Layer { raw: f[0].clone(), gz: f[1].clone(), size: std.num.parse_u64(f[2]) ?? 0, deps: f[3] == "deps" }) }
+            }
+            let _ = try { std.sys.Fs.remove("${c.cache}/tmp/$id.meta")? } catch { std.sys.IoError { .. } => () }
+        }
+    }
+    Done { at: w.at, ok: ciforge.succeeded(o), ms, log: o.stdout.clone(), entry: Entry { ms, layers } }
+}
+
+priv fn read_blob(c: Context, l: ciforge.image.Layer) -> Vec<u8> needs { std.sys.Fs } fails { ciforge.Error } {
+    try { std.sys.Fs.read("${c.cache}/blobs/${l.gz}")? } catch {
+        std.sys.IoError { .. } => fail ciforge.Error { what: "a cached layer disappeared; run again" }
+    }
+}
+
+priv fn native_image(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step, w: Work) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ciforge.Error } {
+    let t = ciforge.now_ms()
+    let base = ciforge.image.base(c.base_name, c.base_id, c.arch, c.cache)?
+    // dependencies first, then sources, then build output, so a build that rewrote a file wins
+    let layers: Vec<ciforge.image.Layer> = []
+    let blobs: Vec<Vec<u8>> = []
+    let stored = blob_layers(w.needs)
+    for l in stored { if l.deps { blobs.push(read_blob(c, l)?); layers.push(l.clone()) } }
+    if !s.files.is_empty() {
+        let (src, bytes) = ciforge.image.compress(ciforge.project.tree_tar(p.files, s.files)?)
+        layers.push(src)
+        blobs.push(bytes)
+    }
+    for l in stored { if !l.deps { blobs.push(read_blob(c, l)?); layers.push(l.clone()) } }
+    let built = ciforge.image.assemble(base, c.settings, layers, blobs, c.tags)?
+    let file = "${c.cache}/tmp/${c.run_tag}-image.tar"
+    let size: u64 = built.archive.len()
+    ciforge.write_atomic(file, "i", built.archive.clone())?
+    let o = ciforge.run(["docker", "load", "-q", "-i", "$file"], "")?
+    let _ = try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { .. } => () }
+    Done {
+        at: w.at, ok: ciforge.succeeded(o), ms: ciforge.now_ms() - t, log: "loaded ${size / 1024} KiB\n${o.stdout}${o.stderr}",
+        entry: Entry { ms: ciforge.now_ms() - t, ids: [built.manifest_id.clone(), built.config_id.clone()] },
+    }
+}
+
+/// BuildKit or the user's own tool, on the host, in the project folder. `CIFORGE_CONTEXT` is a
+/// folder holding the sources plus everything the steps built.
+priv fn host_image(c: Context, p: ciforge.project.Project, s: ciforge.plan.Step, w: Work) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ciforge.Error } {
+    let t = ciforge.now_ms()
+    let ctx = "${c.cache}/tmp/${c.run_tag}-context"
+    ciforge.mkdirs(ctx)?
+    ensure_tree(c, p, s, c.run_tag)?
+    let archives: Vec<str> = ["${c.cache}/src/${s.tree}.tar"]
+    for l in blob_layers(w.needs) { archives.push("${c.cache}/blobs/${l.gz}") }
+    for a in archives {
+        let o = ciforge.run(["tar", "-xf", "$a", "-C", "$ctx", "--strip-components", "1"], "")?
+        if !ciforge.succeeded(o) { fail ciforge.Error { what: "cannot prepare the build context: ${o.stderr.trim()}" } }
+    }
+    let cmd = ciforge.command(["env", "CIFORGE_IMAGE=${c.tags[0]}", "CIFORGE_TAGS=${std.text.join(c.tags, " ")}", "CIFORGE_CONTEXT=$ctx", "sh", "-c", "${s.cmd}"])
+    cmd.cwd = if c.builder == "buildkit" { ctx.clone() } else { c.root.clone() }
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let o = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => fail ciforge.Error { what: "cannot start the image command" } }
+    let _ = try { std.sys.Fs.remove_tree(ctx)? } catch { std.sys.IoError { .. } => () }
+    Done { at: w.at, ok: ciforge.succeeded(o), ms: ciforge.now_ms() - t, log: o.stdout.clone(), entry: Entry {} }
+}
+
+priv fn perform(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, w: Work) -> Done needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let s = plan.steps[w.at]
+    try {
+        if s.kind == .Image {
+            if c.builder == "native" { native_image(c, p, s, w)? } else { host_image(c, p, s, w)? }
+        } else {
+            run_script(c, p, s, plan.deps_key, w)?
+        }
+    } catch {
+        ciforge.Error { what } => Done { at: w.at, ok: false, ms: 0, log: what, entry: Entry {} }
+    }
+}
+
+priv fn line(mark: str, name: str, note: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("  $mark ${ciforge.pad(name, 12)} $note\n") ?? ()
+}
+
+priv fn indent(log: str) -> str {
+    let out = ""
+    for l in log.trim().split("\n") { out.push("    | $l\n") }
+    out
+}
+
+/// `hits[i]` is the cached result of step i, if any.
+pub fn run(c: Context, p: ciforge.project.Project, plan: ciforge.plan.Plan, hits: Vec<Option<Entry>>, wanted: Vec<bool>, verbose: bool) -> Report
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let n = plan.steps.len()
+    let r = Report {}
+    let entries: Vec<Option<Entry>> = []
+    let state: Vec<u64> = [] // 0 waiting, 1 running, 2 passed, 3 failed or skipped, 4 not needed
+    let finish: Vec<u64> = Vec.filled<u64>(n, 0)
+    for i in 0..n {
+        entries.push(hits[i].clone())
+        if !wanted[i] { state.push(4) }
+        else if hits[i].is_some() {
+            state.push(2)
+            r.cached += 1
+            line("=", plan.steps[i].name, "cached")
+        } else { state.push(0) }
+    }
+    let ready = std.sync.Channel.unbounded<Work>()
+    let done = std.sync.Channel.unbounded<Done>()
+    let lanes: Vec<u64> = []
+    for i in 0..std.num.min(c.worker.jobs, n) { lanes.push(i) }
+    scope {
+        let crew = fork {
+            std.tasks.par_for(lanes) { _ =>
+                while true {
+                    let w = ready.recv() ?? break
+                    let _ = done.send(perform(c, p, plan, w))
+                }
+            }
+        }
+        let running: u64 = 0
+        while true {
+            for i in 0..n {
+                if state[i] != 0 { continue }
+                let go = true
+                let blocked = false
+                for d in plan.steps[i].needs {
+                    if state[d] == 3 { blocked = true }
+                    if state[d] == 0 || state[d] == 1 { go = false }
+                }
+                if blocked {
+                    state[i] = 3
+                    line("-", plan.steps[i].name, "skipped")
+                } else if go && r.ok {
+                    let have: Vec<Entry> = []
+                    for d in plan.steps[i].needs { if entries[d] is .Some(e) { have.push(e.clone()) } }
+                    state[i] = 1
+                    running += 1
+                    let _ = ready.send(Work { at: i, needs: have })
+                }
+            }
+            if running == 0 { break }
+            let d = done.recv() ?? break
+            running -= 1
+            let s = plan.steps[d.at].clone()
+            r.ran += 1
+            let start: u64 = 0
+            for x in s.needs { start = std.num.max(start, finish[x]) }
+            finish[d.at] = start + d.ms
+            r.critical_ms = std.num.max(r.critical_ms, finish[d.at])
+            if d.ok {
+                state[d.at] = 2
+                line("+", s.name, ciforge.show_ms(d.ms))
+                if verbose { std.sys.Stdio.write_out(indent(d.log)) ?? () }
+                // the install lives in the worker; host-side builders keep their own cache
+                if c.save && s.kind != .Install && (s.kind == .Script || c.builder == "native") {
+                    try { ciforge.write_atomic("${c.cache}/steps/${s.key}", c.run_tag, std.bytes.of_str(std.json.encode<Entry>(d.entry)))? } catch {
+                        ciforge.Error { what } => std.sys.Stdio.eprintln("ciforge: $what")
+                    }
+                }
+                entries[d.at] = .Some(d.entry.clone())
+            } else {
+                state[d.at] = 3
+                r.ok = false
+                line("x", s.name, "failed after ${ciforge.show_ms(d.ms)}: ${s.cmd}")
+                std.sys.Stdio.write_out(indent(d.log)) ?? ()
+            }
+        }
+        ready.close()
+        let _ = crew.join()
+    }
+    for i in 0..n { if state[i] == 0 { line("-", plan.steps[i].name, "skipped") } }
+    std.sync.Channel.close_drain(move ready) { move _w => () }
+    std.sync.Channel.close_drain(move done) { move _d => () }
+    r
+}
